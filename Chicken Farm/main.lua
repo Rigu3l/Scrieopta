@@ -70,6 +70,14 @@ local walkThread = nil
 local warned = {}
 local walkStatus = nil
 
+local HITBOX_NAME = "ScrieoptaHitbox"
+
+local hitboxState = {
+    enabled = false,
+    size = 20,
+}
+local hitboxPart = nil
+
 local function resolveRemote()
     local paper = ReplicatedStorage:FindFirstChild("Paper")
     local remotes = paper and paper:FindFirstChild("Remotes")
@@ -250,6 +258,45 @@ local function stopWalking()
     updateWalkStatus("idle")
 end
 
+local function removeHitbox()
+    if hitboxPart then
+        pcall(function()
+            hitboxPart:Destroy()
+        end)
+        hitboxPart = nil
+    end
+end
+
+-- Client-side part: exists on this machine only. Client Touched handlers see
+-- it; a server-side collector does not. If the server owns egg collection,
+-- collection will not widen — that is what the test tells you.
+local function buildHitbox()
+    removeHitbox()
+
+    local _, root, character = getHumanoid()
+    if not root or not character then
+        return
+    end
+
+    local part = Instance.new("Part")
+    part.Name = HITBOX_NAME
+    part.Size = Vector3.new(hitboxState.size, hitboxState.size, hitboxState.size)
+    part.CFrame = root.CFrame
+    part.Transparency = 1
+    part.CanCollide = false
+    part.CanTouch = true
+    part.CanQuery = false
+    part.Massless = true
+    part.Parent = character
+
+    local weld = Instance.new("WeldConstraint")
+    weld.Part0 = root
+    weld.Part1 = part
+    weld.Parent = part
+
+    hitboxPart = part
+end
+
 local Window = Rayfield:CreateWindow({
     Name = "Chicken Farm",
     LoadingTitle = "Chicken Farm",
@@ -404,10 +451,59 @@ MainTab:CreateToggle({
     end,
 })
 
+MainTab:CreateSection("Hitbox")
+
+MainTab:CreateSlider({
+    Name = "Hitbox size",
+    Range = { 5, 100 },
+    Increment = 5,
+    Suffix = "studs",
+    CurrentValue = hitboxState.size,
+    Flag = "hitboxSize",
+    Callback = function(value)
+        hitboxState.size = math.floor(value)
+        if hitboxState.enabled then
+            buildHitbox()
+        end
+    end,
+})
+
+MainTab:CreateToggle({
+    Name = "Expand Hitbox (test)",
+    CurrentValue = false,
+    Flag = "hitboxEnabled",
+    Callback = function(enabled)
+        hitboxState.enabled = enabled
+
+        if enabled then
+            buildHitbox()
+        else
+            removeHitbox()
+        end
+
+        Rayfield:Notify({
+            Title = "Hitbox",
+            Content = enabled
+                and (hitboxState.size .. "-stud touch cube welded to root")
+                or "removed",
+            Duration = 3,
+            Image = 4483362458,
+        })
+    end,
+})
+
+LocalPlayer.CharacterAdded:Connect(function()
+    if hitboxState.enabled then
+        task.wait(1)
+        buildHitbox()
+    end
+end)
+
 MainTab:CreateSection("Session")
 
 local function teardown()
     stopWalking()
+    removeHitbox()
 
     local keys = {}
     for key in pairs(loopThreads) do
