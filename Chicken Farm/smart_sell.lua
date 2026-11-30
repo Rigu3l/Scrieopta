@@ -10,11 +10,11 @@
 --   workspace.Plots[LocalPlayer.Name].Processing.Main.UI
 --       PerSec.Text  -> "12.5K per second"
 --       Eggs.Text    -> "48.5K"
---   workspace.Plots[LocalPlayer.Name].Buttons.UpgradeProcess.Button.UI
---       Title.Text   -> "+1.2K per second"   (gain of one level)
---       Cost.Text    -> "$3.4M"              (price of one level)
---       .Color       -> green when affordable, red when not
---   ...Buttons.UpgradeProcess10x.Button.UI  -> same fields for the x10 button
+--   workspace.Plots[LocalPlayer.Name].Buttons.UpgradeProcess.Button
+--       .UI.Title.Text -> "+1.2K per second"  (gain of one level)
+--       .UI.Cost.Text  -> "$3.4M"             (price of one level)
+--       .Color         -> green when affordable, red when not
+--   ...Buttons.UpgradeProcess10x.Button     -> same fields for the x10 button
 --
 -- Upgrades call the game's own remotes:
 --   __remotefunction:InvokeServer("Upgrade Process Level")
@@ -140,14 +140,20 @@ local function getBoard(plot)
     return getUI(plot, "Processing", "Main", "UI")
 end
 
--- Reads one upgrade button: price, gain of the purchase, button colour.
-local function readButton(buttonUI)
-    if not buttonUI then
+-- Reads one upgrade button part: price and gain come from its UI children, the
+-- green/red affordability colour lives on the part itself (Buttons.X.Button.Color).
+local function readButton(buttonPart)
+    if not buttonPart then
         return nil
     end
 
-    local title = buttonUI:FindFirstChild("Title")
-    local cost = buttonUI:FindFirstChild("Cost")
+    local ui = buttonPart:FindFirstChild("UI")
+    if not ui then
+        return nil
+    end
+
+    local title = ui:FindFirstChild("Title")
+    local cost = ui:FindFirstChild("Cost")
 
     if not title or not cost then
         return nil
@@ -158,7 +164,7 @@ local function readButton(buttonUI)
         cost = parseCompact(cost.Text),
         costText = cost.Text,
         gainText = title.Text,
-        buttonColor = buttonUI.Color,
+        buttonColor = buttonPart.Color,
     }
 end
 
@@ -170,7 +176,7 @@ local function isAffordable(button)
     end
 
     local color = button.buttonColor
-    if not color then
+    if typeof(color) ~= "Color3" then
         return false
     end
 
@@ -206,11 +212,11 @@ local function readState()
     smart.queue = eggs and parseCompact(eggs.Text) or 0
     smart.sourceNote = "plot board"
 
-    local singleUI = getUI(plot, "Buttons", "UpgradeProcess", "Button", "UI")
-    local bulkUI = getUI(plot, "Buttons", "UpgradeProcess10x", "Button", "UI")
+    local singlePart = getUI(plot, "Buttons", "UpgradeProcess", "Button")
+    local bulkPart = getUI(plot, "Buttons", "UpgradeProcess10x", "Button")
 
-    smart.single = readButton(singleUI)
-    smart.bulk = readButton(bulkUI)
+    smart.single = readButton(singlePart)
+    smart.bulk = readButton(bulkPart)
 
     if smart.single and smart.single.gain then
         smart.gain = smart.single.gain
