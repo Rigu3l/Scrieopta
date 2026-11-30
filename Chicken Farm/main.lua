@@ -14,6 +14,16 @@
 -- Obby 2x egg reward is claimed through __remotefunction too:
 --   InvokeServer("Claim Obby") -> ok, message, gated on the game's own
 --   workspace.Map.EggMultiplierPart.UI.ObbyCd.Available flag
+
+-- Playtime, index and rebirth rewards ride the same remote:
+--   InvokeServer("Get Playtime Rewards")         -> ok, Elapsed/Claimed/Rewards
+--   InvokeServer("Claim Playtime Reward", index) -> ok, message
+--   InvokeServer("Claim Index Reward", milestone) -> ok, message
+--   InvokeServer("Rebirth")                      -> ok, message
+-- The Rewards tab drives all three. Rebirth only fires while the panel subtitle
+-- reads "Requirement:", and the index walk stops as soon as the claim button
+-- greys out.
+
 --
 -- Smart Sell Speed reads the plot board the game already updates, no require:
 --   workspace.Plots[LocalPlayer.Name].Processing.Main.UI.PerSec.Text  speed
@@ -944,6 +954,671 @@ local function stopObby()
 
     updateObbyStatus("stopped")
 end
+-- Playtime, index and rebirth rewards ---------------------------------------
+-- Three more plain remote calls, each with a gate the client can read:
+--   InvokeServer("Get Playtime Rewards") -> ok, { Elapsed, Claimed, Rewards }
+--   InvokeServer("Claim Playtime Reward", index) -> ok, message
+--   InvokeServer("Claim Index Reward", milestone) -> ok, message
+--   InvokeServer("Rebirth") -> ok, message
+-- Playtime readiness is the reward table's own Time ladder measured against the
+-- Elapsed the server just handed back; the panel itself only redraws while open.
+-- Index readiness is the claim button the game repaints ("CLAIM!" once the
+-- discovery count covers the next milestone). Claiming wants the milestone
+-- number, so a rejected attempt is read as "already claimed" and the walk moves
+-- up one. Rebirth readiness is the subtitle the game rewrites on every cash
+-- change: "Requirement:" affordable, "Requirement" short, "Max rebirth!" done.
+
+local PLAYTIME_TIMES = {
+    60, 180, 300, 600, 900, 1320, 1800, 2400, 3000, 3600, 4500, 5100, 6000, 7200, 10800,
+}
+local PLAYTIME_REFRESH = 30
+local INDEX_MILESTONE_COUNT = 26
+local INDEX_STEP = 5
+local INDEX_ATTEMPTS_PER_TICK = 3
+local INDEX_SPECIALS = {
+    "Golden", "Spooky", "Pumpkin", "Pie", "Corn", "Scarecrow", "Pilgrim", "Turkey",
+}
+local REBIRTH_MIN_RETRY = 5
+
+local playtime = {
+    running = false,
+    interval = 10,
+    claims = 0,
+    tries = 0,
+    elapsed = nil,
+    fetchedAt = 0,
+    claimed = {},
+    note = "idle",
+    lastResult = "none yet",
+}
+
+local indexRewards = {
+    running = false,
+    interval = 6,
+    claims = 0,
+    tries = 0,
+    discovered = nil,
+    claimed = {},
+    gateText = nil,
+    note = "idle",
+    lastResult = "none yet",
+}
+
+local rebirth = {
+    running = false,
+    interval = 10,
+    count = 0,
+    tries = 0,
+    gateText = nil,
+    progressText = nil,
+    note = "idle",
+    lastResult = "none yet",
+    lastTryAt = -REBIRTH_MIN_RETRY,
+}
+
+local playtimeThread = nil
+local indexThread = nil
+local rebirthThread = nil
+local playtimeStatus = nil
+local playtimeLog = nil
+local indexStatus = nil
+local indexLog = nil
+local rebirthStatus = nil
+local rebirthLog = nil
+
+local function formatClock(seconds)
+    local total = math.max(0, math.ceil(seconds or 0))
+    local hours = total // 3600
+    local minutes = total % 3600 // 60
+    local secs = total % 60
+
+    if hours > 0 then
+        return string.format("%d:%02d:%02d", hours, minutes, secs)
+    end
+
+    return string.format("%d:%02d", minutes, secs)
+end
+
+local function getPlayerGui()
+    return LocalPlayer:FindFirstChild("PlayerGui")
+end
+
+-- Playtime ------------------------------------------------------------------
+
+local function playtimeElapsed()
+    if playtime.elapsed == nil then
+        return nil
+    end
+
+    return playtime.elapsed + (os.clock() - playtime.fetchedAt)
+end
+
+local function fetchPlaytime()
+    local remote = resolveRemote()
+    if not remote then
+        return false
+    end
+
+    local called, ok, data = pcall(function()
+        return remote:InvokeServer("Get Playtime Rewards")
+    end)
+
+    if not called or not ok or type(data) ~= "table" then
+        return false
+    end
+
+    playtime.elapsed = tonumber(data.Elapsed) or playtime.elapsed
+    playtime.fetchedAt = os.clock()
+    playtime.claimed = {}
+
+    local claimed = data.Claimed
+    if type(claimed) == "table" then
+        for _, value in ipairs(claimed) do
+            local index = tonumber(value)
+            if index then
+                playtime.claimed[index] = true
+            end
+        end
+
+        for key, value in pairs(claimed) do
+            if type(key) == "string" and value then
+                local index = tonumber(key)
+                if index then
+                    playtime.claimed[index] = true
+                end
+            end
+        end
+    end
+
+    return true
+end
+
+local function invokePlaytime(index)
+    local remote = resolveRemote()
+
+    if not remote then
+        return false, "remote missing"
+    end
+
+    local called, ok, message = pcall(function()
+        return remote:InvokeServer("Claim Playtime Reward", index)
+    end)
+
+    if not called then
+        return false, "invoke failed: " .. tostring(ok)
+    end
+
+    if ok then
+        return true, tostring(message or "claimed")
+    end
+
+    return false, tostring(message or "rejected")
+end
+
+local function logPlaytime(message)
+    playtime.lastResult = message
+
+    if playtimeLog then
+        playtimeLog:Set({
+            Title = "Last playtime claim",
+            Content = message,
+        })
+    end
+end
+
+local function updatePlaytimeStatus(note)
+    if note then
+        playtime.note = note
+    end
+
+    if not playtimeStatus then
+        return
+    end
+
+    local elapsed = playtimeElapsed() or 0
+    local nextIndex = nil
+    local remaining = 0
+
+    for index, seconds in ipairs(PLAYTIME_TIMES) do
+        if not playtime.claimed[index] then
+            nextIndex = index
+            remaining = seconds - elapsed
+            break
+        end
+    end
+
+    local nextText = "all claimed"
+
+    if nextIndex then
+        if remaining > 0 then
+            nextText = string.format("#%d in %s", nextIndex, formatClock(remaining))
+        else
+            nextText = string.format("#%d ready", nextIndex)
+        end
+    end
+
+    playtimeStatus:Set({
+        Title = "Playtime rewards",
+        Content = string.format(
+            "state: %s\nclaimed: %d  tries: %d\nelapsed: %s\nnext: %s\n%s",
+            playtime.running and "running" or "stopped",
+            playtime.claims,
+            playtime.tries,
+            formatClock(elapsed),
+            nextText,
+            playtime.note or "idle"
+        ),
+    })
+end
+
+local function playtimeTick(force)
+    if force or playtime.elapsed == nil or os.clock() - playtime.fetchedAt > PLAYTIME_REFRESH then
+        fetchPlaytime()
+    end
+
+    local elapsed = playtimeElapsed()
+
+    if elapsed == nil then
+        updatePlaytimeStatus("Get Playtime Rewards returned nothing")
+        return
+    end
+
+    for index, seconds in ipairs(PLAYTIME_TIMES) do
+        if not playtime.claimed[index] then
+            if elapsed + 0.5 < seconds then
+                break
+            end
+
+            playtime.tries = playtime.tries + 1
+            local ok, message = invokePlaytime(index)
+
+            if not ok then
+                logPlaytime(string.format("#%d rejected - %s", index, message))
+                updatePlaytimeStatus("claim rejected - " .. message)
+                return
+            end
+
+            playtime.claimed[index] = true
+            playtime.claims = playtime.claims + 1
+            logPlaytime(string.format("#%d claimed - %s", index, message))
+            updatePlaytimeStatus("claimed #" .. index)
+        end
+    end
+
+    updatePlaytimeStatus()
+end
+
+-- Index ---------------------------------------------------------------------
+
+local function readIndexGate()
+    local gui = getPlayerGui()
+    local screen = gui and gui:FindFirstChild("Index")
+    local frame = screen and screen:FindFirstChild("Frame")
+    local rewards = frame and frame:FindFirstChild("Rewards")
+
+    if not rewards then
+        return nil, "index panel not found"
+    end
+
+    local claim = rewards:FindFirstChild("Claim")
+    local main = claim and claim:FindFirstChild("Main")
+    local labelFrame = main and main:FindFirstChild("LabelFrame")
+    local label = labelFrame and labelFrame:FindFirstChild("Label")
+
+    if not claim or not label then
+        return nil, "index claim button not found"
+    end
+
+    local text = tostring(label.Text or "")
+
+    -- The button is hidden once every milestone is claimed; its label keeps
+    -- the last text, so visibility is part of the gate.
+    if claim.Visible == false then
+        return false, text
+    end
+
+    return text == "CLAIM!", text
+end
+
+-- Paper.Stats is the clean source, but executors refuse require(Paper) with a
+-- capability error, so a failed read leaves the count unknown rather than off.
+local function readIndexCounts()
+    local stats = loadEggStats()
+
+    if not stats then
+        return nil
+    end
+
+    local readClaimed, claimedValue = pcall(stats.GetValue, stats, "IndexRewardsClaimed")
+    if readClaimed and type(claimedValue) == "table" then
+        for key, value in pairs(claimedValue) do
+            local milestone = tonumber(key)
+            if milestone and value then
+                indexRewards.claimed[milestone] = true
+            end
+        end
+    end
+
+    local count = 0
+    local readChicken, chickenIndex = pcall(stats.GetValue, stats, "ChickenIndex")
+
+    if readChicken and type(chickenIndex) == "table" then
+        local seen = {}
+
+        for key, value in pairs(chickenIndex) do
+            local tier = tonumber(key)
+            if tier and value and not seen[tier] then
+                seen[tier] = true
+                count = count + 1
+            end
+        end
+    end
+
+    local readSpecial, specialIndex = pcall(stats.GetValue, stats, "SpecialIndex")
+
+    if readSpecial and type(specialIndex) == "table" then
+        for _, key in ipairs(INDEX_SPECIALS) do
+            if specialIndex[key] then
+                count = count + 1
+            end
+        end
+    end
+
+    if not (readChicken or readSpecial) then
+        return nil
+    end
+
+    return count
+end
+
+local function invokeIndexClaim(milestone)
+    local remote = resolveRemote()
+
+    if not remote then
+        return false, "remote missing"
+    end
+
+    local called, ok, message = pcall(function()
+        return remote:InvokeServer("Claim Index Reward", milestone)
+    end)
+
+    if not called then
+        return false, "invoke failed: " .. tostring(ok)
+    end
+
+    if ok then
+        return true, tostring(message or "claimed")
+    end
+
+    return false, tostring(message or "rejected")
+end
+
+local function logIndex(message)
+    indexRewards.lastResult = message
+
+    if indexLog then
+        indexLog:Set({
+            Title = "Last index claim",
+            Content = message,
+        })
+    end
+end
+
+local function nextIndexMilestone()
+    for milestone = 1, INDEX_MILESTONE_COUNT do
+        if not indexRewards.claimed[milestone] then
+            return milestone
+        end
+    end
+
+    return nil
+end
+
+local function updateIndexStatus(note)
+    if note then
+        indexRewards.note = note
+    end
+
+    if not indexStatus then
+        return
+    end
+
+    local target = nextIndexMilestone()
+
+    indexStatus:Set({
+        Title = "Index rewards",
+        Content = string.format(
+            "state: %s\nclaimed: %d  tries: %d\ndiscovered: %s\nnext: %s\ngate: %s\n%s",
+            indexRewards.running and "running" or "stopped",
+            indexRewards.claims,
+            indexRewards.tries,
+            indexRewards.discovered and tostring(indexRewards.discovered) or "unknown",
+            target and string.format("#%d needs %d", target, target * INDEX_STEP) or "all claimed",
+            indexRewards.gateText or "not read yet",
+            indexRewards.note or "idle"
+        ),
+    })
+end
+
+local function indexTick()
+    local ready, gateText = readIndexGate()
+    indexRewards.gateText = gateText
+
+    if ready == nil then
+        updateIndexStatus(gateText)
+        return
+    end
+
+    if not ready then
+        updateIndexStatus("nothing ready - " .. (gateText or "closed"))
+        return
+    end
+
+    indexRewards.discovered = readIndexCounts() or indexRewards.discovered
+
+    for _ = 1, INDEX_ATTEMPTS_PER_TICK do
+        local target = nextIndexMilestone()
+
+        if not target then
+            updateIndexStatus("all milestone rewards claimed")
+            return
+        end
+
+        indexRewards.tries = indexRewards.tries + 1
+        local ok, message = invokeIndexClaim(target)
+
+        if ok then
+            indexRewards.claimed[target] = true
+            indexRewards.claims = indexRewards.claims + 1
+            logIndex(string.format("#%d claimed - %s", target, message))
+            updateIndexStatus("claimed #" .. target)
+        else
+            -- The button said something is claimable, so a rejection here means
+            -- this milestone was already taken: step over it and try the next.
+            indexRewards.claimed[target] = true
+            logIndex(string.format("#%d rejected - %s", target, message))
+        end
+    end
+
+    updateIndexStatus()
+end
+
+-- Rebirth -------------------------------------------------------------------
+
+local function readRebirthGate()
+    local gui = getPlayerGui()
+    local screen = gui and gui:FindFirstChild("Rebirth")
+    local frame = screen and screen:FindFirstChild("Frame")
+    local main = frame and frame:FindFirstChild("Main")
+
+    if not main then
+        return false, "rebirth panel not found", nil
+    end
+
+    local subtitle = main:FindFirstChild("Subtitle")
+    local progress = main:FindFirstChild("Progress")
+    local amount = progress and progress:FindFirstChild("Amount")
+    local text = subtitle and tostring(subtitle.Text or "") or ""
+    local progressText = amount and tostring(amount.Text or "") or nil
+
+    if text == "Max rebirth!" then
+        return false, "max rebirth", progressText
+    end
+
+    if text == "Requirement:" then
+        return true, "requirement met", progressText
+    end
+
+    return false, "need more cash", progressText
+end
+
+local function invokeRebirth()
+    local remote = resolveRemote()
+
+    if not remote then
+        return false, "remote missing"
+    end
+
+    local called, ok, message = pcall(function()
+        return remote:InvokeServer("Rebirth")
+    end)
+
+    if not called then
+        return false, "invoke failed: " .. tostring(ok)
+    end
+
+    if ok then
+        return true, tostring(message or "rebirthed")
+    end
+
+    return false, tostring(message or "rejected")
+end
+
+local function logRebirth(message)
+    rebirth.lastResult = message
+
+    if rebirthLog then
+        rebirthLog:Set({
+            Title = "Last rebirth",
+            Content = message,
+        })
+    end
+end
+
+local function updateRebirthStatus(note)
+    if note then
+        rebirth.note = note
+    end
+
+    if not rebirthStatus then
+        return
+    end
+
+    rebirthStatus:Set({
+        Title = "Rebirth",
+        Content = string.format(
+            "state: %s\nrebirths: %d  tries: %d\ngate: %s\nprogress: %s\n%s",
+            rebirth.running and "running" or "stopped",
+            rebirth.count,
+            rebirth.tries,
+            rebirth.gateText or "not read yet",
+            rebirth.progressText or "not read yet",
+            rebirth.note or "idle"
+        ),
+    })
+end
+
+local function rebirthTick(force)
+    local open, gateText, progressText = readRebirthGate()
+    rebirth.gateText = gateText
+    rebirth.progressText = progressText
+
+    if not open then
+        updateRebirthStatus(gateText)
+        return
+    end
+
+    if not force and os.clock() - rebirth.lastTryAt < REBIRTH_MIN_RETRY then
+        updateRebirthStatus("ready - waiting out the retry floor")
+        return
+    end
+
+    rebirth.lastTryAt = os.clock()
+    rebirth.tries = rebirth.tries + 1
+
+    local ok, message = invokeRebirth()
+
+    if ok then
+        rebirth.count = rebirth.count + 1
+        logRebirth(string.format("#%d done - %s", rebirth.count, message))
+        updateRebirthStatus("rebirthed - " .. message)
+    else
+        logRebirth(string.format("#%d rejected - %s", rebirth.tries, message))
+        updateRebirthStatus("rebirth rejected - " .. message)
+    end
+end
+
+-- Threads -------------------------------------------------------------------
+
+local function startPlaytime()
+    if playtimeThread then
+        return
+    end
+
+    playtime.running = true
+
+    playtimeThread = task.spawn(function()
+        while playtime.running do
+            local done, err = pcall(playtimeTick)
+
+            if not done then
+                warnOnce("playtime-tick", "playtime tick failed: " .. tostring(err))
+            end
+
+            task.wait(playtime.interval)
+        end
+
+        playtimeThread = nil
+    end)
+end
+
+local function stopPlaytime()
+    playtime.running = false
+
+    if playtimeThread then
+        pcall(task.cancel, playtimeThread)
+        playtimeThread = nil
+    end
+
+    updatePlaytimeStatus("stopped")
+end
+
+local function startIndex()
+    if indexThread then
+        return
+    end
+
+    indexRewards.running = true
+
+    indexThread = task.spawn(function()
+        while indexRewards.running do
+            local done, err = pcall(indexTick)
+
+            if not done then
+                warnOnce("index-tick", "index tick failed: " .. tostring(err))
+            end
+
+            task.wait(indexRewards.interval)
+        end
+
+        indexThread = nil
+    end)
+end
+
+local function stopIndex()
+    indexRewards.running = false
+
+    if indexThread then
+        pcall(task.cancel, indexThread)
+        indexThread = nil
+    end
+
+    updateIndexStatus("stopped")
+end
+
+local function startRebirth()
+    if rebirthThread then
+        return
+    end
+
+    rebirth.running = true
+
+    rebirthThread = task.spawn(function()
+        while rebirth.running do
+            local done, err = pcall(rebirthTick)
+
+            if not done then
+                warnOnce("rebirth-tick", "rebirth tick failed: " .. tostring(err))
+            end
+
+            task.wait(rebirth.interval)
+        end
+
+        rebirthThread = nil
+    end)
+end
+
+local function stopRebirth()
+    rebirth.running = false
+
+    if rebirthThread then
+        pcall(task.cancel, rebirthThread)
+        rebirthThread = nil
+    end
+
+    updateRebirthStatus("stopped")
+end
+
 local function removeHitbox()
     if hitboxPart then
         pcall(function()
@@ -1314,6 +1989,7 @@ local Window = Rayfield:CreateWindow({
 local FarmTab = Window:CreateTab("Farm", 4483362458)
 local MoveTab = Window:CreateTab("Movement")
 local EggTab = Window:CreateTab("Eggs")
+local RewardsTab = Window:CreateTab("Rewards")
 local SessionTab = Window:CreateTab("Session")
 
 FarmTab:CreateSection("Loops")
@@ -1823,12 +2499,180 @@ EggTab:CreateButton({
         end
     end,
 })
+RewardsTab:CreateSection("Playtime rewards")
+
+playtimeStatus = RewardsTab:CreateParagraph({
+    Title = "Playtime rewards",
+    Content = "idle",
+})
+
+playtimeLog = RewardsTab:CreateParagraph({
+    Title = "Last playtime claim",
+    Content = "none yet",
+})
+
+RewardsTab:CreateToggle({
+    Name = "Auto Claim Playtime Rewards",
+    CurrentValue = false,
+    Flag = "playtimeClaim",
+    Callback = function(enabled)
+        if enabled then
+            startPlaytime()
+        else
+            stopPlaytime()
+        end
+
+        Rayfield:Notify({
+            Title = "Playtime rewards",
+            Content = enabled and "claiming every ready milestone" or "stopped",
+            Duration = 2,
+            Image = 4483362458,
+        })
+    end,
+})
+
+RewardsTab:CreateSlider({
+    Name = "Playtime check interval",
+    Range = { 2, 60 },
+    Increment = 1,
+    Suffix = "s",
+    CurrentValue = playtime.interval,
+    Flag = "playtimeInterval",
+    Callback = function(value)
+        playtime.interval = math.floor(value)
+    end,
+})
+
+RewardsTab:CreateButton({
+    Name = "Claim playtime now",
+    Callback = function()
+        local done, err = pcall(playtimeTick, true)
+
+        if not done then
+            warn("[chicken-farm-main] playtime claim failed: " .. tostring(err))
+        end
+    end,
+})
+
+RewardsTab:CreateSection("Index rewards")
+
+indexStatus = RewardsTab:CreateParagraph({
+    Title = "Index rewards",
+    Content = "idle",
+})
+
+indexLog = RewardsTab:CreateParagraph({
+    Title = "Last index claim",
+    Content = "none yet",
+})
+
+RewardsTab:CreateToggle({
+    Name = "Auto Claim Index Rewards",
+    CurrentValue = false,
+    Flag = "indexClaim",
+    Callback = function(enabled)
+        if enabled then
+            startIndex()
+        else
+            stopIndex()
+        end
+
+        Rayfield:Notify({
+            Title = "Index rewards",
+            Content = enabled and "claiming while the button is green" or "stopped",
+            Duration = 2,
+            Image = 4483362458,
+        })
+    end,
+})
+
+RewardsTab:CreateSlider({
+    Name = "Index check interval",
+    Range = { 2, 60 },
+    Increment = 1,
+    Suffix = "s",
+    CurrentValue = indexRewards.interval,
+    Flag = "indexInterval",
+    Callback = function(value)
+        indexRewards.interval = math.floor(value)
+    end,
+})
+
+RewardsTab:CreateButton({
+    Name = "Claim index now",
+    Callback = function()
+        local done, err = pcall(indexTick)
+
+        if not done then
+            warn("[chicken-farm-main] index claim failed: " .. tostring(err))
+        end
+    end,
+})
+
+RewardsTab:CreateSection("Rebirth")
+
+rebirthStatus = RewardsTab:CreateParagraph({
+    Title = "Rebirth",
+    Content = "idle",
+})
+
+rebirthLog = RewardsTab:CreateParagraph({
+    Title = "Last rebirth",
+    Content = "none yet",
+})
+
+RewardsTab:CreateToggle({
+    Name = "Auto Rebirth",
+    CurrentValue = false,
+    Flag = "autoRebirth",
+    Callback = function(enabled)
+        if enabled then
+            startRebirth()
+        else
+            stopRebirth()
+        end
+
+        Rayfield:Notify({
+            Title = "Auto Rebirth",
+            Content = enabled and "rebirthing the moment the cost is met" or "stopped",
+            Duration = 2,
+            Image = 4483362458,
+        })
+    end,
+})
+
+RewardsTab:CreateSlider({
+    Name = "Rebirth check interval",
+    Range = { 2, 60 },
+    Increment = 1,
+    Suffix = "s",
+    CurrentValue = rebirth.interval,
+    Flag = "rebirthInterval",
+    Callback = function(value)
+        rebirth.interval = math.floor(value)
+    end,
+})
+
+RewardsTab:CreateButton({
+    Name = "Rebirth now",
+    Callback = function()
+        local done, err = pcall(rebirthTick, true)
+
+        if not done then
+            warn("[chicken-farm-main] rebirth failed: " .. tostring(err))
+        end
+    end,
+})
+
 SessionTab:CreateSection("Session")
 
 local function teardown()
     stopWalking()
     stopEggCollect()
     stopObby()
+    stopPlaytime()
+    stopIndex()
+    stopRebirth()
     stopSmart()
     removeHitbox()
 
@@ -1864,9 +2708,12 @@ shared.ChickenFarmMain = {
     smart = smart,
     egg = egg,
     obby = obby,
+    playtime = playtime,
+    indexRewards = indexRewards,
+    rebirth = rebirth,
 }
 
-print("[chicken-farm-main] loaded - tabs: Farm | Movement | Eggs | Session, obby claim ready")
+print("[chicken-farm-main] loaded - tabs: Farm | Movement | Eggs | Rewards | Session, obby + rewards ready")
 
 -- Paint the pipeline panel once the plot board exists.
 task.defer(function()
