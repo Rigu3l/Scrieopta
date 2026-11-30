@@ -26,9 +26,9 @@ if not ok or not Rayfield then
 end
 
 local WAYPOINTS = {
-    Vector3.new(-1, 2, -147),  -- pos1
-    Vector3.new(0, 2, -154),   -- pos2
-    Vector3.new(-10, 2, -153), -- pos3
+    Vector3.new(-1, 2, -148),  -- pos1
+    Vector3.new(-1, 2, -154),   -- pos2
+    Vector3.new(-10, 2, -154), -- pos3
     Vector3.new(-10, 2, -148), -- pos4
 }
 
