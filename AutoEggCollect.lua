@@ -1,5 +1,5 @@
 --[[
-    Chicken Farm — Auto Egg Collect
+    Chicken Farm — Auto Egg Collect  (v2: no-teleport modes)
     Built against the build in ChickenFarm.zip.
 
     Harvest path, confirmed from the game's own client:
@@ -8,13 +8,16 @@
       Network.FireServer -> ReplicatedStorage.Paper.Remotes.__remoteevent:FireServer(name, ...)
       The remote is a bare pass-through: no packing, no nonce, no signature.
 
+    Three ways to reach an egg, set by CONFIG.MODE:
+      "Fire"  — fire the remote from where you stand. No movement at all.
+      "Walk"  — Humanoid:MoveTo the egg, fire on arrival. Zero CFrame abuse.
+      "Pull"  — PivotTo the egg onto your character, then fire.
+
     Egg world objects: workspace.Eggs
-      model.Name        = egg UID (exactly the string the server wants back)
-      Attribute "Tier"    = 1..N (chicken tier)
-      Attribute "Type"    = 1 Normal, 2 Golden, 3 Diamond, 4 Rainbow, 5 Void
-      Attribute "Gems"    = optional gem payload
-      Attribute "Limited" = optional (event eggs)
-      Attribute "Weather" = optional (weather eggs)
+      model.Name             = egg UID (exactly the string the server wants back)
+      Attribute "Tier"       = 1..N (chicken tier)
+      Attribute "Type"       = 1 Normal, 2 Golden, 3 Diamond, 4 Rainbow, 5 Void
+      Attribute "Gems"       = optional gem payload
       Attribute "LuckyBlock" = present only on dropped lucky blocks (skipped here)
 
     Run as a LocalScript (executor, or Studio under StarterPlayerScripts).
@@ -26,14 +29,21 @@ local UserInputService = game:GetService("UserInputService")
 
 -- ── config ──────────────────────────────────────────────────────────────────
 local CONFIG = {
+    MODE                = "Walk",  -- "Fire" | "Walk" | "Pull"
+
     TOGGLE_KEY          = Enum.KeyCode.RightShift,
     ENABLED_ON_START    = true,
 
-    MAX_REACH           = 8.0,   -- studs: collect in place, no hop needed
-    TELEPORT            = true,  -- hop to eggs outside MAX_REACH
-    TELEPORT_HEIGHT     = 3.0,   -- studs above the egg to land at
-    TELEPORT_DWELL      = 0.08,  -- let the server see the new position first
-    RESTORE_POSITION    = true,  -- return to where you were after a hop
+    -- Fire mode: how far away the remote still gets fired from.
+    FIRE_REACH          = math.huge,
+    -- Walk mode: stop and fire once this close (you can touch at ~1.5).
+    WALK_STOP           = 2.5,
+    -- Walk mode: give up on an egg that can't be reached after this long.
+    WALK_TIMEOUT        = 5.0,
+    WALK_REPATH         = 0.4,
+    -- Pull mode: how far to yank an egg in before firing.
+    PULL_OFFSET         = Vector3.new(0, 1.5, 0),
+    PULL_SETTLE         = 0.12,
 
     COLLECT_DELAY       = 0.07,  -- min seconds between remote fires
     SCAN_INTERVAL       = 0.15,  -- idle poll when no eggs are up
@@ -41,14 +51,19 @@ local CONFIG = {
     IGNORE_LUCKY_BLOCKS = true,  -- dropped lucky blocks share workspace.Eggs
     IGNORE_WEATHER      = false, -- set true to skip weather eggs
     DESTROY_LOCAL       = true,  -- mirror the stock client: egg vanishes for you
+
+    VERIFY              = true,  -- sample stats after each fire to score the server
+    VERIFY_DELAY        = 0.45,
     SHOW_UI             = true,
 }
 
 -- Rarity weighting, from ReplicatedStorage.Tables.Collectables.Egg.Types.
--- Higher number wins when two eggs are up at once.
 local PRIORITY = { [1] = 1, [2] = 2, [3] = 3, [4] = 4, [5] = 5 }
 
--- ── services and refs ───────────────────────────────────────────────────────
+-- Stats that move when a collect lands. Whichever exists gets sampled.
+local PROBE_STATS = { "EggsProcessing", "EggsCollected", "TotalEggs", "Cash" }
+
+-- ── refs ────────────────────────────────────────────────────────────────────
 local Player = Players.LocalPlayer
 
 local Paper = ReplicatedStorage:WaitForChild("Paper", 30)
@@ -61,11 +76,24 @@ assert(RemoteEvent, "[AutoEgg] __remoteevent missing — game update likely")
 local EggFolder = workspace:WaitForChild("Eggs", 30)
 assert(EggFolder, "[AutoEgg] workspace.Eggs missing")
 
+-- Same module the game already loaded; require is cached, no second copy.
+local statsModule = nil
+do
+    local ok, module = pcall(require, Paper)
+    if ok and type(module) == "table" and module.Stats then
+        statsModule = module.Stats
+    end
+end
+
 -- ── state ───────────────────────────────────────────────────────────────────
 local enabled = CONFIG.ENABLED_ON_START
 local lastFire = 0
 local collected = 0
+local accepted, rejected = 0, 0
 local failures = 0
+local skipped = {}    -- egg -> os.clock() it was given up on
+local walkTarget = nil
+local walkStarted = 0
 
 -- ── helpers ─────────────────────────────────────────────────────────────────
 local function getCharacter()
@@ -78,7 +106,7 @@ local function getCharacter()
     if not hrp or not humanoid or humanoid.Health <= 0 then
         return nil
     end
-    return character, hrp
+    return character, hrp, humanoid
 end
 
 local function getEggPosition(egg)
@@ -86,7 +114,6 @@ local function getEggPosition(egg)
     if part and part:IsA("BasePart") then
         return part.Position
     end
-    -- Every stock egg ships a PrimaryPart; this is the fallback only.
     local ok, pivot = pcall(function()
         return egg:GetPivot()
     end)
@@ -100,7 +127,6 @@ local function isEligible(egg)
     if not egg.Parent or not egg:IsA("Model") then
         return false
     end
-    -- Real eggs always carry Tier; lucky blocks do not, but they carry LuckyBlock.
     if egg:GetAttribute("Tier") == nil then
         return false
     end
@@ -110,11 +136,44 @@ local function isEligible(egg)
     if CONFIG.IGNORE_WEATHER and egg:GetAttribute("Weather") ~= nil then
         return false
     end
+    if skipped[egg] then
+        return false
+    end
     return true
 end
 
+local function statSnapshot()
+    local snapshot = {}
+    if not statsModule then
+        return snapshot
+    end
+    for _, name in ipairs(PROBE_STATS) do
+        local ok, value = pcall(statsModule.GetValue, statsModule, name)
+        if ok and type(value) == "number" then
+            snapshot[name] = value
+        end
+    end
+    return snapshot
+end
+
+local function verify(before)
+    if not CONFIG.VERIFY or next(before) == nil then
+        return
+    end
+    task.delay(CONFIG.VERIFY_DELAY, function()
+        local after = statSnapshot()
+        for name, value in pairs(before) do
+            if after[name] and after[name] ~= value then
+                accepted += 1
+                return
+            end
+        end
+        rejected += 1
+    end)
+end
+
 -- Rarest first, nearest first inside a rarity band.
-local function scan(hrp)
+local function scan(hrp, reach)
     local candidates = {}
 
     for _, egg in ipairs(EggFolder:GetChildren()) do
@@ -122,7 +181,7 @@ local function scan(hrp)
             local position = getEggPosition(egg)
             if position then
                 local distance = (hrp.Position - position).Magnitude
-                if distance <= CONFIG.MAX_REACH or CONFIG.TELEPORT then
+                if distance <= reach then
                     table.insert(candidates, {
                         Egg = egg,
                         Position = position,
@@ -144,43 +203,83 @@ local function scan(hrp)
     return candidates
 end
 
-local function collect(entry, hrp)
-    local egg = entry.Egg
-    if not egg.Parent then
-        return false
-    end
-
-    local restore = nil
-
-    if entry.Distance > CONFIG.MAX_REACH then
-        if not CONFIG.TELEPORT then
-            return false
-        end
-        restore = hrp.CFrame
-        hrp.CFrame = CFrame.new(entry.Position + Vector3.new(0, CONFIG.TELEPORT_HEIGHT, 0))
-        -- Position replicates to the server on its own tick; firing on the same
-        -- frame a distance check exists will get rejected.
-        task.wait(CONFIG.TELEPORT_DWELL)
-        if not egg.Parent then
-            if restore and CONFIG.RESTORE_POSITION then
-                hrp.CFrame = restore
-            end
-            return false
-        end
-    end
-
+local function fireCollect(egg)
+    local before = statSnapshot()
     RemoteEvent:FireServer("Collect Egg", egg.Name)
     lastFire = os.clock()
     collected += 1
-
+    verify(before)
     if CONFIG.DESTROY_LOCAL then
         egg:Destroy()
     end
+end
 
-    if restore and CONFIG.RESTORE_POSITION then
-        hrp.CFrame = restore
+-- ── modes ───────────────────────────────────────────────────────────────────
+
+-- Fire: no movement. Correct if the server trusts the uid alone.
+local function stepFire(hrp)
+    local candidates = scan(hrp, CONFIG.FIRE_REACH)
+    if #candidates == 0 then
+        return false
+    end
+    fireCollect(candidates[1].Egg)
+    return true
+end
+
+-- Walk: legit travel. Correct if the server checks distance or line of sight.
+local function stepWalk(hrp, humanoid)
+    local candidates = scan(hrp, math.huge)
+    local target = candidates[1]
+    if not target then
+        walkTarget = nil
+        return false
     end
 
+    if target.Distance <= CONFIG.WALK_STOP then
+        humanoid:MoveTo(hrp.Position)   -- brake
+        walkTarget = nil
+        fireCollect(target.Egg)
+        return true
+    end
+
+    if walkTarget ~= target.Egg or os.clock() - walkStarted > CONFIG.WALK_REPATH then
+        walkTarget = target.Egg
+        walkStarted = os.clock()
+        humanoid:MoveTo(target.Position)
+    end
+
+    -- Nothing arrived: unreachable (behind a fence, other plot, floating).
+    if os.clock() - walkStarted > CONFIG.WALK_TIMEOUT then
+        skipped[target.Egg] = os.clock()
+        walkTarget = nil
+        task.delay(15, function()
+            skipped[target.Egg] = nil
+        end)
+    end
+
+    return true
+end
+
+-- Pull: bring the egg to you. Client-side pivot of a client-owned model.
+local function stepPull(hrp)
+    local candidates = scan(hrp, math.huge)
+    local target = candidates[1]
+    if not target then
+        return false
+    end
+    if target.Distance > CONFIG.WALK_STOP then
+        local ok = pcall(function()
+            target.Egg:PivotTo(CFrame.new(hrp.Position + CONFIG.PULL_OFFSET))
+        end)
+        if not ok then
+            skipped[target.Egg] = os.clock()
+            return true
+        end
+        task.wait(CONFIG.PULL_SETTLE)
+    end
+    -- The game's own Touched handler will usually fire here too; the uid is
+    -- consumed once server-side, so a duplicate fire is a no-op.
+    fireCollect(target.Egg)
     return true
 end
 
@@ -192,29 +291,35 @@ task.spawn(function()
             continue
         end
 
-        local _, hrp = getCharacter()
+        local _, hrp, humanoid = getCharacter()
         if not hrp then
             task.wait(0.5)
-            continue
-        end
-
-        local candidates = scan(hrp)
-
-        if #candidates == 0 then
-            task.wait(CONFIG.SCAN_INTERVAL)
             continue
         end
 
         local gap = CONFIG.COLLECT_DELAY - (os.clock() - lastFire)
         if gap > 0 then
             task.wait(gap)
+            continue
         end
 
-        local ok, err = pcall(collect, candidates[1], hrp)
+        local ok, busy = pcall(function()
+            if CONFIG.MODE == "Fire" then
+                return stepFire(hrp)
+            elseif CONFIG.MODE == "Walk" then
+                return stepWalk(hrp, humanoid)
+            elseif CONFIG.MODE == "Pull" then
+                return stepPull(hrp)
+            end
+            return false
+        end)
+
         if not ok then
             failures += 1
-            warn("[AutoEgg] collect failed: " .. tostring(err))
+            warn("[AutoEgg] step failed: " .. tostring(busy))
             task.wait(0.25)
+        elseif not busy then
+            task.wait(CONFIG.SCAN_INTERVAL)
         end
     end
 end)
@@ -226,6 +331,7 @@ UserInputService.InputBegan:Connect(function(input, processed)
     end
     if input.KeyCode == CONFIG.TOGGLE_KEY then
         enabled = not enabled
+        walkTarget = nil
     end
 end)
 
@@ -246,7 +352,7 @@ if CONFIG.SHOW_UI then
         panel.Name = "Panel"
         panel.AnchorPoint = Vector2.new(1, 0)
         panel.Position = UDim2.new(1, -14, 0, 86)
-        panel.Size = UDim2.fromOffset(196, 56)
+        panel.Size = UDim2.fromOffset(210, 56)
         panel.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
         panel.BackgroundTransparency = 0.12
         panel.BorderSizePixel = 0
@@ -270,7 +376,6 @@ if CONFIG.SHOW_UI then
         title.TextSize = 13
         title.TextXAlignment = Enum.TextXAlignment.Left
         title.TextColor3 = Color3.fromRGB(120, 235, 160)
-        title.Text = "AUTO EGGS  ·  ON"
         title.Parent = panel
 
         local status = Instance.new("TextLabel")
@@ -281,17 +386,19 @@ if CONFIG.SHOW_UI then
         status.TextSize = 12
         status.TextXAlignment = Enum.TextXAlignment.Left
         status.TextColor3 = Color3.fromRGB(160, 160, 170)
-        status.Text = "collected 0"
         status.Parent = panel
 
         while true do
-            title.Text = "AUTO EGGS  ·  " .. (enabled and "ON" or "OFF")
+            title.Text = ("AUTO EGGS · %s · %s"):format(CONFIG.MODE:upper(), enabled and "ON" or "OFF")
             title.TextColor3 = enabled and Color3.fromRGB(120, 235, 160) or Color3.fromRGB(235, 120, 120)
             stroke.Color = enabled and Color3.fromRGB(80, 220, 140) or Color3.fromRGB(235, 120, 120)
 
-            local line = ("collected %d  ·  %s"):format(collected, CONFIG.TOGGLE_KEY.Name)
+            local line = ("%d sent · ok %d · no %d"):format(collected, accepted, rejected)
             if failures > 0 then
-                line = line .. ("  ·  err %d"):format(failures)
+                line = line .. (" · err %d"):format(failures)
+            end
+            if CONFIG.VERIFY and not statsModule then
+                line = line .. " · stats n/a"
             end
             status.Text = line
 
