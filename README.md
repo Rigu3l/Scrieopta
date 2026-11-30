@@ -36,13 +36,15 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/sidneyy1/Scrieopta/ma
 
 ### Chicken Farm
 
-See [`Chicken Farm/`](Chicken%20Farm/) — Auto Deposit Eggs + Auto Collect Cash for Chicken Farm (PlaceId 137233438285284). Both loops call `ReplicatedStorage.Paper.Remotes.__remotefunction`.
+See [`Chicken Farm/`](Chicken%20Farm/) — main hub for Chicken Farm (PlaceId 137233438285284): Auto Deposit Eggs, Auto Collect Cash, Auto Walk to Collect, Auto Merge Chickens, Auto Buy Chickens (1/5/25/100/1000) and Auto Upgrade Sell Speed plus an Upgrade Once button. Commands go through `ReplicatedStorage.Paper.Remotes.__remotefunction`.
 
 Direct loadstring (no router):
 
 ```lua
-loadstring(game:HttpGet("https://raw.githubusercontent.com/sidneyy1/Scrieopta/main/Chicken%20Farm/chicken_farm_auto.lua"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/sidneyy1/Scrieopta/main/Chicken%20Farm/main.lua"))()
 ```
+
+Developer tools in the same folder: `remote_probe.lua` (logs remote calls), `collect_replay.lua` and `collect_sweep.lua` (Collect Egg id tests), `walk_loop.lua` (standalone waypoint walker).
 
 ## RemoteSpy (any game)
 
