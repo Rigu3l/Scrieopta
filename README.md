@@ -34,6 +34,16 @@ Direct loadstring (no router):
 loadstring(game:HttpGet("https://raw.githubusercontent.com/sidneyy1/Scrieopta/main/Saber%20Simulator/saber_autofarm_option1.lua"))()
 ```
 
+### Chicken Farm
+
+See [`Chicken Farm/`](Chicken%20Farm/) — Auto Deposit Eggs + Auto Collect Cash for Chicken Farm (PlaceId 137233438285284). Both loops call `ReplicatedStorage.Paper.Remotes.__remotefunction`.
+
+Direct loadstring (no router):
+
+```lua
+loadstring(game:HttpGet("https://raw.githubusercontent.com/sidneyy1/Scrieopta/main/Chicken%20Farm/chicken_farm_auto.lua"))()
+```
+
 ## RemoteSpy (any game)
 
 `RemoteSpy.lua` at the repo root — hooks every RemoteEvent / RemoteFunction and streams the calls live to the RemoteSpy Receiver site (Supabase). Works in any game, not just the ones above.
