@@ -1,4 +1,4 @@
-﻿-- Chicken Farm â€” Smart Sell Speed (Rayfield UI)
+-- Chicken Farm - Smart Sell Speed (Rayfield UI)
 -- Game: Chicken Farm (Skandi Studios), PlaceId 137233438285284
 --
 -- Keeps processing speed at or above N% of the eggs queued for sale.
@@ -17,7 +17,7 @@
 --   __remotefunction:InvokeServer("Upgrade Process Level")      +1 level
 --   __remotefunction:InvokeServer("Upgrade Process Level x10")  +10 levels (Rebirth >= 1)
 --   __remotefunction:InvokeServer("Purchase Upgrade", "ProcessSpeedUpgrade")
---                                                               cheaper speed multiplier
+--                                                               speed multiplier upgrade
 -- Costs come from the same functions the buttons use, so the cash gate is exact.
 --
 -- Start with Dry run ON. It prints everything and sends nothing.
@@ -68,7 +68,6 @@ local warned = {}
 local tickThread = nil
 local statusParagraph = nil
 local logParagraph = nil
-
 
 local function warnOnce(key, message)
     if warned[key] then
@@ -127,7 +126,7 @@ local function statValue(paper, name)
         return paper.Stats.GetValue(name)
     end)
 
-    if got then
+    if got and type(value) == "number" then
         return value
     end
     return nil
@@ -182,8 +181,8 @@ local function processBulkCost(chickens, level, levels)
     return total
 end
 
--- Total multiplier applied on top of GetProcessAmount, same factors the game
--- uses in the processing board: friend boost, event boost, upgrade boost.
+-- Total multiplier on top of GetProcessAmount, same factors as the processing
+-- board: friend boost, event boost, upgrade boost.
 local function speedMultiplier(paper, chickens)
     local friends = statValue(paper, "Friends") or 0
     local upgradeLevel = statValue(paper, "ProcessSpeedUpgrade") or 0
@@ -243,7 +242,7 @@ local function invokeCommand(...)
         return false, tostring(result)
     end
 
-    -- The game returns (true) on success, (false, reason) on failure.
+    -- The game returns true on success, (false, reason) on failure.
     if result == false then
         return false, tostring(message)
     end
@@ -280,7 +279,7 @@ local function formatNumber(value)
     if type(value) ~= "number" then
         return "?"
     end
-    if value < 1e6 then
+    if value < 1000 then
         return string.format("%d", math.floor(value))
     end
 
@@ -301,17 +300,15 @@ local function updateStatus(decision)
         return
     end
 
-    local queue = smart.queue
-    local speed = smart.speed
-    local target = targetFor(queue, smart.ratio)
+    local target = targetFor(smart.queue, smart.ratio)
     local levelText = smart.level and tostring(math.floor(smart.level)) or "?"
 
     statusParagraph:Set({
         Title = "Sell pipeline",
         Content = string.format(
-            "queued eggs: %s\nspeed: %s /s\ntarget: %s /s\nratio: %d%%\nlevel: %s   rebirth: %s\nupgrades: %d/%d\nmode: %s\n%s",
-            formatNumber(queue),
-            formatNumber(speed),
+            "queued eggs: %s\nspeed: %s /s\ntarget: %s /s\nratio: %d%%\nlevel: %s   rebirth: %s\npurchases: %d/%d\nmode: %s\n%s",
+            formatNumber(smart.queue),
+            formatNumber(smart.speed),
             formatNumber(target),
             smart.ratio,
             levelText,
@@ -338,8 +335,8 @@ end
 -- One decision per tick:
 --   1. read queue, level, speed
 --   2. target = ceil(queue * ratio / 100)
---   3. stop if speed >= target or upgrade cap reached
---   4. pick the cheaper of +1 level, +10 levels, or the ProcessSpeedUpgrade
+--   3. stop if speed >= target or the purchase cap is reached
+--   4. pick +10 levels, +1 level, or the ProcessSpeedUpgrade
 --   5. gate on cash using the game's own cost functions
 local function tick()
     local paper, chickens = readState()
@@ -359,12 +356,22 @@ local function tick()
     local target = targetFor(queue, smart.ratio)
 
     if speed >= target then
-        updateStatus(string.format("holding â€” %s/s covers %s%% of %s queued", formatNumber(speed), smart.ratio, formatNumber(queue)))
+        updateStatus(string.format(
+            "holding - %s/s covers %d%% of %s queued",
+            formatNumber(speed),
+            smart.ratio,
+            formatNumber(queue)
+        ))
         return
     end
 
     if smart.upgrades >= smart.upgradeCap then
-        updateStatus(string.format("cap reached (%d) â€” speed %s below %s", smart.upgradeCap, formatNumber(speed), formatNumber(target)))
+        updateStatus(string.format(
+            "cap reached (%d) - speed %s below %s",
+            smart.upgradeCap,
+            formatNumber(speed),
+            formatNumber(target)
+        ))
         return
     end
 
@@ -380,33 +387,29 @@ local function tick()
     local bulkAllowed = rebirth >= PROCESS_BULK_REBIRTH
 
     local speedLevel = math.floor(statValue(paper, "ProcessSpeedUpgrade") or 0)
-    local speedCost = nil
     local speedAllowed = speedLevel < PROCESS_SPEED_MAX_LEVEL
+    local speedCost = nil
 
     if speedAllowed and chickens and chickens.GetUpgradeCost then
         local got, value = pcall(chickens.GetUpgradeCost, "ProcessSpeedUpgrade", speedLevel)
-        if got then
+        if got and type(value) == "number" then
             speedCost = value
         end
     end
 
-    local choice = "none"
-    local choiceCost = nil
-    local choiceCommand = nil
+    local choice = "+1 level"
+    local choiceCost = singleCost
+    local choiceCommand = "Upgrade Process Level"
 
     -- Batch first: 10 levels in one round-trip when the gap is wide enough and
-    -- the cash covers the batch; otherwise fall back to a single level.
+    -- the cash covers the batch.
     if bulkAllowed and bulkGain > 0 and (target - speed) > singleGain and cash >= bulkCost then
         choice = string.format("+%d levels", PROCESS_BULK_LEVELS)
         choiceCost = bulkCost
         choiceCommand = "Upgrade Process Level x10"
-    else
-        choice = "+1 level"
-        choiceCost = singleCost
-        choiceCommand = "Upgrade Process Level"
     end
 
-    -- Cheaper speed multiplier wins when it buys more speed per dollar.
+    -- The speed multiplier wins when it buys more speed per dollar.
     if smart.buySpeedUpgrade and speedAllowed and type(speedCost) == "number" and speedCost > 0 then
         local levelEfficiency = singleGain / math.max(1, singleCost)
         local speedEfficiency = (processAmount(chickens, level, rebirth) * 0.1) / math.max(1, speedCost)
@@ -427,7 +430,7 @@ local function tick()
 
     if not affordable then
         updateStatus(string.format(
-            "need $%s for %s â€” have $%s (gap %s/s)",
+            "need $%s for %s - have $%s (gap %s/s)",
             formatNumber(choiceCost),
             choice,
             formatNumber(cash),
@@ -438,7 +441,7 @@ local function tick()
 
     if smart.dryRun then
         updateStatus(string.format("would buy %s for $%s (gap %s/s)", choice, formatNumber(choiceCost), formatNumber(gap)))
-        logLine(string.format("dry run â€” skipped %s, $%s", choice, formatNumber(choiceCost)))
+        logLine(string.format("dry run - skipped %s, $%s", choice, formatNumber(choiceCost)))
         return
     end
 
@@ -453,7 +456,7 @@ local function tick()
     logLine(string.format("bought %s for $%s", choice, formatNumber(choiceCost)))
 
     readState()
-    updateStatus(string.format("bought %s â€” speed now %s/s", choice, formatNumber(smart.speed)))
+    updateStatus(string.format("bought %s - speed now %s/s", choice, formatNumber(smart.speed)))
 end
 
 local function startTick()
@@ -503,7 +506,7 @@ MainTab:CreateSection("Live data")
 
 statusParagraph = MainTab:CreateParagraph({
     Title = "Sell pipeline",
-    Content = "readingâ€¦",
+    Content = "reading...",
 })
 
 logParagraph = MainTab:CreateParagraph({
@@ -527,7 +530,7 @@ MainTab:CreateSlider({
 })
 
 MainTab:CreateSlider({
-    Name = "Upgrade cap",
+    Name = "Purchase cap",
     Range = { 1, 200 },
     Increment = 1,
     Suffix = "purchases",
@@ -622,7 +625,7 @@ MainTab:CreateButton({
 
 shared.ChickenFarmSmartSell = { destroy = teardown }
 
--- Auto-load: paint the panel once stats have replicated.
+-- Paint the panel once stats have replicated.
 task.defer(function()
     task.wait(4)
     readState()
