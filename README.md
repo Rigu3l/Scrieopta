@@ -46,7 +46,7 @@ Live feed: https://sidneyy1.github.io/RemoteSpy-Receiver/
 
 ## Rayfield UI sample (any game)
 
-`RayfieldSample.lua` at the repo root — Rayfield Gen1 window with a working No Clip toggle, `N` keybind, config saving and a clean unload. Use it as the skeleton for any UI script.
+`RayfieldSample.lua` at the repo root — Rayfield Gen1 window with a working No Clip toggle, `N` keybind, an Auto Upgrade Team loop for `ReplicatedStorage.Remotes.UpgradeTeam`, config saving and a clean unload. Use it as the skeleton for any UI script.
 
 ```lua
 loadstring(game:HttpGet("https://raw.githubusercontent.com/sidneyy1/Scrieopta/main/RayfieldSample.lua"))()

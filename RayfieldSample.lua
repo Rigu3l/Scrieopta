@@ -2,11 +2,16 @@
 -- Loader: sirius.menu/rayfield (Rayfield Gen1)
 -- Verified against library release Build 1.762, interface UU2NX
 
-local Players    = game:GetService("Players")
-local RunService = game:GetService("RunService")
+local Players           = game:GetService("Players")
+local RunService        = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local LocalPlayer = Players.LocalPlayer
 local shared = getgenv and getgenv() or _G
+
+-- UpgradeTeam remote: amount is the first argument, one call per tick.
+local UPGRADE_TEAM_AMOUNT = 35
+local UPGRADE_TEAM_INTERVAL = 1
 
 -- Re-execution: tear the previous window down before loading another.
 if shared.RayfieldSample then
@@ -25,6 +30,7 @@ end
 
 local state = {
     noClip = false,
+    upgradeTeam = false,
 }
 
 -- Weak keys: respawns discard character parts, nothing to keep them alive.
@@ -64,6 +70,60 @@ local steppedConnection = RunService.Stepped:Connect(function()
         applyNoClip()
     end
 end)
+
+-- UpgradeTeam loop. Remote resolves per tick so games that stream remotes late
+-- still get picked up, and every invoke is guarded: a broken remote never kills
+-- the thread.
+local upgradeTeamThread
+local upgradeTeamWarned = false
+
+local function upgradeTeamOnce()
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    local remote = remotes and remotes:FindFirstChild("UpgradeTeam")
+
+    if not remote or not remote:IsA("RemoteFunction") then
+        if not upgradeTeamWarned then
+            upgradeTeamWarned = true
+            warn("[rayfield-sample] ReplicatedStorage.Remotes.UpgradeTeam not found; retrying")
+        end
+        return false
+    end
+
+    upgradeTeamWarned = false
+
+    local invoked, err = pcall(function()
+        remote:InvokeServer(UPGRADE_TEAM_AMOUNT)
+    end)
+
+    if not invoked then
+        warn("[rayfield-sample] UpgradeTeam failed: " .. tostring(err))
+        return false
+    end
+
+    return true
+end
+
+local function startUpgradeTeamLoop()
+    if upgradeTeamThread then
+        return
+    end
+
+    upgradeTeamThread = task.spawn(function()
+        while state.upgradeTeam do
+            upgradeTeamOnce()
+            task.wait(UPGRADE_TEAM_INTERVAL)
+        end
+        upgradeTeamThread = nil
+    end)
+end
+
+local function stopUpgradeTeamLoop()
+    state.upgradeTeam = false
+    if upgradeTeamThread then
+        pcall(task.cancel, upgradeTeamThread)
+        upgradeTeamThread = nil
+    end
+end
 
 local Window = Rayfield:CreateWindow({
     Name = "Bench Hub",
@@ -115,9 +175,36 @@ MainTab:CreateKeybind({
     end,
 })
 
+MainTab:CreateSection("Team")
+
+MainTab:CreateToggle({
+    Name = "Auto Upgrade Team",
+    CurrentValue = false,
+    Flag = "upgradeTeam",
+    Callback = function(enabled)
+        state.upgradeTeam = enabled
+        if enabled then
+            startUpgradeTeamLoop()
+        else
+            stopUpgradeTeamLoop()
+        end
+
+        Rayfield:Notify({
+            Title = "Upgrade Team",
+            Content = enabled
+                and ("looping every " .. UPGRADE_TEAM_INTERVAL .. "s")
+                or "loop stopped",
+            Duration = 2,
+            Image = 4483362458,
+        })
+    end,
+})
+
 MainTab:CreateSection("Session")
 
 local function teardown()
+    stopUpgradeTeamLoop()
+
     if steppedConnection then
         steppedConnection:Disconnect()
         steppedConnection = nil
