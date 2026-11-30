@@ -40,9 +40,9 @@ local ok, Rayfield = pcall(function()
     return loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 end)
 
-if not ok or not Rayfield then
-    warn("[smart-sell] library load failed: " .. tostring(Rayfield))
-    return
+if not ok or type(Rayfield) ~= "table" then
+    warn("[smart-sell] library load failed: " .. tostring(Rayfield) .. " - console mode")
+    Rayfield = nil
 end
 
 local TICK_INTERVAL = 1
@@ -287,6 +287,8 @@ local function formatNumber(value)
 end
 
 local function updateStatus(decision)
+    smart.lastDecision = decision
+
     if not statusParagraph then
         return
     end
@@ -438,24 +440,30 @@ local function stopTick()
     end
 end
 
-local Window = Rayfield:CreateWindow({
-    Name = "Smart Sell Speed",
-    LoadingTitle = "Smart Sell Speed",
-    LoadingSubtitle = "queue-aware upgrades",
-    Theme = "Default",
-    DisableRayfieldPrompts = true,
-    DisableBuildWarnings = true,
-    ConfigurationSaving = {
-        Enabled = true,
-        FolderName = "Scrieopta",
-        FileName = "ChickenFarmSmartSell",
-    },
-    KeySystem = false,
-})
+local teardown = nil
 
-local MainTab = Window:CreateTab("Sell", 4483362458)
+-- The UI library can fail on some executors (capability sandbox, CoreGui
+-- restrictions). The purchase logic never depends on it, so a failed build
+-- falls through to console mode further down instead of killing the script.
+local function buildUI()
+    local Window = Rayfield:CreateWindow({
+        Name = "Smart Sell Speed",
+        LoadingTitle = "Smart Sell Speed",
+        LoadingSubtitle = "queue-aware upgrades",
+        Theme = "Default",
+        DisableRayfieldPrompts = true,
+        DisableBuildWarnings = true,
+        ConfigurationSaving = {
+            Enabled = true,
+            FolderName = "Scrieopta",
+            FileName = "ChickenFarmSmartSell",
+        },
+        KeySystem = false,
+    })
 
-MainTab:CreateSection("Live data")
+    local MainTab = Window:CreateTab("Sell", 4483362458)
+
+    MainTab:CreateSection("Live data")
 
 statusParagraph = MainTab:CreateParagraph({
     Title = "Sell pipeline",
@@ -550,31 +558,89 @@ MainTab:CreateToggle({
 
 MainTab:CreateSection("Session")
 
-local function teardown()
-    stopTick()
+    local function shutdown()
+        stopTick()
 
-    pcall(function()
-        Rayfield:Destroy()
-    end)
+        pcall(function()
+            Rayfield:Destroy()
+        end)
 
-    if shared.ChickenFarmSmartSell and shared.ChickenFarmSmartSell.destroy == teardown then
-        shared.ChickenFarmSmartSell = nil
+        if shared.ChickenFarmSmartSell and shared.ChickenFarmSmartSell.destroy == shutdown then
+            shared.ChickenFarmSmartSell = nil
+        end
     end
-end
+
+    teardown = shutdown
 
 MainTab:CreateButton({
     Name = "Unload UI",
-    Callback = teardown,
+    Callback = shutdown,
 })
 
-shared.ChickenFarmSmartSell = { destroy = teardown }
+    return true
+end
+
+local uiOK, uiErr = pcall(buildUI)
+
+if not uiOK then
+    warn("[smart-sell] UI unavailable (" .. tostring(uiErr) .. ") - running console mode")
+end
+
+local function consoleLine(decision)
+    print(string.format(
+        "[smart-sell] queue=%s speed=%s/s target=%s/s ratio=%d%% mode=%s | %s",
+        formatNumber(smart.queue),
+        formatNumber(smart.speed),
+        formatNumber(targetFor(smart.queue, smart.ratio)),
+        smart.ratio,
+        smart.dryRun and "dry run" or "live",
+        decision or smart.sourceNote
+    ))
+end
+
+if uiOK then
+    shared.ChickenFarmSmartSell = { destroy = teardown }
+else
+    -- Console mode: same decision loop, same dry run default, printed instead
+    -- of painted. Toggle live purchases by editing smart.dryRun through
+    -- shared.ChickenFarmSmartSell.
+    smart.running = true
+    smart.dryRun = true
+
+    local consoleThread = task.spawn(function()
+        while smart.running do
+            local done, err = pcall(function()
+                tick()
+                consoleLine(smart.lastDecision)
+            end)
+            if not done then
+                warnOnce("console-tick", "tick failed: " .. tostring(err))
+            end
+            task.wait(TICK_INTERVAL)
+        end
+    end)
+
+    shared.ChickenFarmSmartSell = {
+        destroy = function()
+            smart.running = false
+            pcall(task.cancel, consoleThread)
+            shared.ChickenFarmSmartSell = nil
+        end,
+        state = smart,
+        setDryRun = function(value)
+            smart.dryRun = value and true or false
+        end,
+    }
+end
+
+print("[smart-sell] loaded - reading plot board, dry run "
+    .. (smart.dryRun and "on" or "off"))
 
 -- Paint the panel once the plot exists.
 task.defer(function()
     for _ = 1, 20 do
         task.wait(1)
-        local plot = readState()
-        if plot then
+        if readState() then
             break
         end
     end
