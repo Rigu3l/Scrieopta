@@ -6,8 +6,17 @@
 --   InvokeServer("Collect Cash")            auto collect loop
 --   InvokeServer("Merge Chickens")          auto merge loop
 --   InvokeServer("Buy Chickens", amount)    auto buy loop, amount 1/5/25/100/1000
---   InvokeServer("Upgrade Process Level")   auto sell-speed loop + Upgrade Once
+--   InvokeServer("Upgrade Process Level")   Upgrade Once + Smart Sell Speed
+--   InvokeServer("Upgrade Process Level x10") Smart Sell Speed, rebirth >= 1
 -- Eggs are collected by walking the waypoint loop (real touch collection).
+--
+-- Smart Sell Speed reads the plot board the game already updates, no require:
+--   workspace.Plots[LocalPlayer.Name].Processing.Main.UI.PerSec.Text  speed
+--   workspace.Plots[LocalPlayer.Name].Processing.Main.UI.Eggs.Text    queue
+--   ...Buttons.UpgradeProcess.Button(.UI.Title/.UI.Cost/.Color)       +1 level
+--   ...Buttons.UpgradeProcess10x.Button                               x10
+-- Keeps speed at or above N% of the queued eggs, buys the cheapest purchase
+-- that closes the gap, and stops at the purchase cap.
 --
 -- Usage:
 --   loadstring(game:HttpGet("https://raw.githubusercontent.com/sidneyy1/Scrieopta/main/Chicken%20Farm/main.lua"))()
@@ -50,7 +59,6 @@ local LOOP_KEYS = {
     "collectCash",
     "mergeChickens",
     "buyChickens",
-    "upgradeSell",
 }
 
 local state = {
@@ -58,17 +66,37 @@ local state = {
     collectCash = false,
     mergeChickens = false,
     buyChickens = false,
-    upgradeSell = false,
     walking = false,
     walkPause = 0.2,
     interval = COMMAND_INTERVAL,
     buyAmount = 1,
 }
 
+-- Sell pipeline state, kept apart from the plain command loops because it reads
+-- the plot board and makes a decision per tick instead of repeating one call.
+local smart = {
+    running = false,
+    dryRun = true,
+    ratio = 10,
+    cap = 50,
+    purchases = 0,
+    queue = nil,
+    speed = nil,
+    gain = nil,
+    single = nil,
+    bulk = nil,
+    sourceNote = "not read yet",
+    lastDecision = nil,
+}
+
 local loopThreads = {}
 local walkThread = nil
 local warned = {}
 local walkStatus = nil
+
+local smartThread = nil
+local smartStatus = nil
+local smartLog = nil
 
 local HITBOX_NAME = "ScrieoptaHitbox"
 
@@ -77,6 +105,14 @@ local hitboxState = {
     size = 20,
 }
 local hitboxPart = nil
+
+local function warnOnce(key, message)
+    if warned[key] then
+        return
+    end
+    warned[key] = true
+    warn("[chicken-farm-main] " .. message)
+end
 
 local function resolveRemote()
     local paper = ReplicatedStorage:FindFirstChild("Paper")
@@ -297,6 +333,319 @@ local function buildHitbox()
     hitboxPart = part
 end
 
+-- Sell pipeline -------------------------------------------------------------
+-- Everything here reads the plot UI the game already updates, so it works
+-- without require(Paper) (executors refuse that with a capability error).
+
+local SMART_TICK = 1
+local AFFORDABLE_COLOR = Color3.fromRGB(101, 184, 65)
+local COLOR_TOLERANCE = 0.02
+
+local SUFFIXES = {
+    k = 1e3, m = 1e6, b = 1e9, t = 1e12,
+    qa = 1e15, qi = 1e18, sx = 1e21, sp = 1e24,
+    oc = 1e27, no = 1e30, dc = 1e33,
+}
+
+-- "1,234" -> 1234, "12.5K" -> 12500, "12.5K per second" -> 12500
+local function parseCompact(text)
+    if type(text) ~= "string" then
+        return nil
+    end
+
+    local cleaned = text:gsub(",", ""):gsub("%$", "")
+    local digits, suffix = cleaned:match("([%d]+%.?[%d]*)%s*([%a]*)")
+
+    if not digits then
+        return nil
+    end
+
+    local value = tonumber(digits)
+    if not value then
+        return nil
+    end
+
+    local multiplier = SUFFIXES[string.lower(suffix or "")]
+    if multiplier then
+        value = value * multiplier
+    end
+
+    return value
+end
+
+local function getUI(instance, ...)
+    local current = instance
+    for _, name in ipairs({ ... }) do
+        if not current then
+            return nil
+        end
+        current = current:FindFirstChild(name)
+    end
+    return current
+end
+
+local function getSmartPlot()
+    local plots = workspace:FindFirstChild("Plots")
+    return plots and plots:FindFirstChild(LocalPlayer.Name) or nil
+end
+
+-- Price and gain live under the button's UI folder; the green/red affordability
+-- colour is a property of the button part itself.
+local function readButton(buttonPart)
+    if not buttonPart then
+        return nil
+    end
+
+    local ui = buttonPart:FindFirstChild("UI")
+    if not ui then
+        return nil
+    end
+
+    local title = ui:FindFirstChild("Title")
+    local cost = ui:FindFirstChild("Cost")
+
+    if not title or not cost then
+        return nil
+    end
+
+    return {
+        gain = parseCompact(title.Text),
+        cost = parseCompact(cost.Text),
+        costText = cost.Text,
+        gainText = title.Text,
+        color = buttonPart.Color,
+    }
+end
+
+-- The game paints the button green exactly when cash covers the price, so the
+-- colour is an affordability check that cannot drift from the server.
+local function isAffordable(button)
+    if not button or typeof(button.color) ~= "Color3" then
+        return false
+    end
+
+    local color = button.color
+    local diff = math.abs(color.R - AFFORDABLE_COLOR.R)
+        + math.abs(color.G - AFFORDABLE_COLOR.G)
+        + math.abs(color.B - AFFORDABLE_COLOR.B)
+
+    return diff <= COLOR_TOLERANCE * 3
+end
+
+local function readSmart()
+    local plot = getSmartPlot()
+    if not plot then
+        smart.sourceNote = "waiting for your plot in workspace.Plots"
+        return nil
+    end
+
+    local board = getUI(plot, "Processing", "Main", "UI")
+    if not board then
+        smart.sourceNote = "waiting for Plot.Processing.Main.UI"
+        return nil
+    end
+
+    local perSec = board:FindFirstChild("PerSec")
+    local eggs = board:FindFirstChild("Eggs")
+
+    if not perSec then
+        smart.sourceNote = "waiting for PerSec label"
+        return nil
+    end
+
+    smart.speed = parseCompact(perSec.Text)
+    smart.queue = eggs and parseCompact(eggs.Text) or 0
+    smart.sourceNote = "plot board"
+
+    smart.single = readButton(getUI(plot, "Buttons", "UpgradeProcess", "Button"))
+    smart.bulk = readButton(getUI(plot, "Buttons", "UpgradeProcess10x", "Button"))
+
+    if smart.single and smart.single.gain then
+        smart.gain = smart.single.gain
+    end
+
+    return plot
+end
+
+local function targetFor(queue, ratio)
+    if not queue then
+        return nil
+    end
+    return math.max(1, math.ceil(queue * ratio / 100))
+end
+
+local function formatNumber(value)
+    if type(value) ~= "number" then
+        return "?"
+    end
+    if value < 1000 then
+        return string.format("%d", math.floor(value))
+    end
+
+    local names = { "K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No", "Dc" }
+    local index = 0
+    local scaled = value
+
+    while scaled >= 1000 and index < #names do
+        scaled = scaled / 1000
+        index = index + 1
+    end
+
+    return string.format("%.2f%s", scaled, names[index])
+end
+
+local function updateSmartStatus(decision)
+    smart.lastDecision = decision
+
+    if not smartStatus then
+        return
+    end
+
+    smartStatus:Set({
+        Title = "Sell pipeline",
+        Content = string.format(
+            "queued eggs: %s\nspeed: %s /s\ntarget: %s /s\nratio: %d%%\n+1 level gives: %s /s\nsource: %s\npurchases: %d/%d\nmode: %s\n%s",
+            formatNumber(smart.queue),
+            formatNumber(smart.speed),
+            formatNumber(targetFor(smart.queue, smart.ratio)),
+            smart.ratio,
+            formatNumber(smart.gain),
+            smart.sourceNote,
+            smart.purchases,
+            smart.cap,
+            smart.dryRun and "dry run" or "live",
+            decision or "idle"
+        ),
+    })
+end
+
+local function logSmart(message)
+    if not smartLog then
+        return
+    end
+
+    smartLog:Set({
+        Title = "Last actions",
+        Content = message,
+    })
+end
+
+-- One decision per tick:
+--   1. read queue, speed and both upgrade buttons from the plot board
+--   2. target = ceil(queue * ratio / 100)
+--   3. hold when speed covers the target or the purchase cap is reached
+--   4. x10 when the gap exceeds one level's gain and the x10 button is green
+--   5. otherwise a single level, gated on the button's own green/red state
+local function smartTick()
+    local plot = readSmart()
+
+    if not plot then
+        updateSmartStatus("waiting")
+        return
+    end
+
+    if smart.speed == nil or smart.queue == nil then
+        updateSmartStatus("waiting for the board to show numbers")
+        return
+    end
+
+    local queue = smart.queue
+    local speed = smart.speed
+    local target = targetFor(queue, smart.ratio)
+
+    if speed >= target then
+        updateSmartStatus(string.format(
+            "holding - %s/s covers %d%% of %s queued",
+            formatNumber(speed),
+            smart.ratio,
+            formatNumber(queue)
+        ))
+        return
+    end
+
+    if smart.purchases >= smart.cap then
+        updateSmartStatus(string.format(
+            "cap reached (%d) - speed %s below %s",
+            smart.cap,
+            formatNumber(speed),
+            formatNumber(target)
+        ))
+        return
+    end
+
+    local gap = target - speed
+    local singleGain = smart.single and smart.single.gain or smart.gain or 0
+
+    local choice = "+1 level"
+    local command = "Upgrade Process Level"
+    local costText = smart.single and smart.single.costText or "?"
+    local affordable = isAffordable(smart.single)
+
+    if smart.bulk and singleGain > 0 and gap > singleGain and isAffordable(smart.bulk) then
+        choice = "x10 levels"
+        command = "Upgrade Process Level x10"
+        costText = smart.bulk.costText
+        affordable = true
+    end
+
+    if not affordable then
+        updateSmartStatus(string.format(
+            "need %s for %s - button is red (gap %s/s)",
+            costText,
+            choice,
+            formatNumber(gap)
+        ))
+        return
+    end
+
+    if smart.dryRun then
+        updateSmartStatus(string.format("would buy %s for %s (gap %s/s)", choice, costText, formatNumber(gap)))
+        logSmart(string.format("dry run - skipped %s, %s", choice, costText))
+        return
+    end
+
+    local beforeGain = smart.single and smart.single.gainText or "?"
+
+    local pushed = invokeCommand(command)
+    if not pushed then
+        updateSmartStatus("purchase failed - see console")
+        logSmart("failed " .. choice .. " - " .. costText)
+        return
+    end
+
+    smart.purchases = smart.purchases + 1
+    logSmart(string.format("bought %s for %s (was %s)", choice, costText, beforeGain))
+
+    readSmart()
+    updateSmartStatus(string.format("bought %s - speed now %s/s", choice, formatNumber(smart.speed)))
+end
+
+local function startSmart()
+    if smartThread then
+        return
+    end
+
+    smartThread = task.spawn(function()
+        while smart.running do
+            local done, err = pcall(smartTick)
+            if not done then
+                warnOnce("smart-tick", "smart tick failed: " .. tostring(err))
+            end
+            task.wait(SMART_TICK)
+        end
+        smartThread = nil
+    end)
+end
+
+local function stopSmart()
+    smart.running = false
+
+    if smartThread then
+        pcall(task.cancel, smartThread)
+        smartThread = nil
+    end
+end
+
 local Window = Rayfield:CreateWindow({
     Name = "Chicken Farm",
     LoadingTitle = "Chicken Farm",
@@ -399,16 +748,100 @@ MainTab:CreateButton({
 
         Rayfield:Notify({
             Title = "Upgrade Process Level",
-            Content = upgraded and "sent" or "failed — see console",
+            Content = upgraded and "sent" or "failed - see console",
             Duration = 2,
             Image = 4483362458,
         })
     end,
 })
 
-createLoopToggle("Auto Upgrade Sell Speed", "upgradeSell", function()
-    return "Upgrade Process Level"
-end)
+smartStatus = MainTab:CreateParagraph({
+    Title = "Sell pipeline",
+    Content = "reading...",
+})
+
+smartLog = MainTab:CreateParagraph({
+    Title = "Last actions",
+    Content = "none yet",
+})
+
+MainTab:CreateToggle({
+    Name = "Smart Sell Speed",
+    CurrentValue = false,
+    Flag = "smartSell",
+    Callback = function(enabled)
+        smart.running = enabled
+
+        if enabled then
+            startSmart()
+        else
+            stopSmart()
+        end
+
+        Rayfield:Notify({
+            Title = "Smart Sell Speed",
+            Content = enabled
+                and (smart.dryRun and "watching (dry run)" or "upgrading while below target")
+                or "stopped",
+            Duration = 2,
+            Image = 4483362458,
+        })
+    end,
+})
+
+MainTab:CreateSlider({
+    Name = "Target ratio",
+    Range = { 1, 50 },
+    Increment = 1,
+    Suffix = "% of queue",
+    CurrentValue = smart.ratio,
+    Flag = "smartRatio",
+    Callback = function(value)
+        smart.ratio = math.floor(value)
+        updateSmartStatus()
+    end,
+})
+
+MainTab:CreateSlider({
+    Name = "Purchase cap",
+    Range = { 1, 200 },
+    Increment = 1,
+    Suffix = "purchases",
+    CurrentValue = smart.cap,
+    Flag = "smartCap",
+    Callback = function(value)
+        smart.cap = math.floor(value)
+        updateSmartStatus()
+    end,
+})
+
+MainTab:CreateToggle({
+    Name = "Dry run (no purchases)",
+    CurrentValue = true,
+    Flag = "smartDryRun",
+    Callback = function(enabled)
+        smart.dryRun = enabled
+        updateSmartStatus()
+    end,
+})
+
+MainTab:CreateButton({
+    Name = "Read pipeline now",
+    Callback = function()
+        local done, err = pcall(smartTick)
+        if not done then
+            warn("[chicken-farm-main] read failed: " .. tostring(err))
+        end
+    end,
+})
+
+MainTab:CreateButton({
+    Name = "Reset purchase count",
+    Callback = function()
+        smart.purchases = 0
+        updateSmartStatus()
+    end,
+})
 
 MainTab:CreateSection("Walk")
 
@@ -503,6 +936,7 @@ MainTab:CreateSection("Session")
 
 local function teardown()
     stopWalking()
+    stopSmart()
     removeHitbox()
 
     local keys = {}
@@ -531,4 +965,19 @@ MainTab:CreateButton({
     Callback = teardown,
 })
 
-shared.ChickenFarmMain = { destroy = teardown }
+shared.ChickenFarmMain = {
+    destroy = teardown,
+    state = state,
+    smart = smart,
+}
+
+-- Paint the pipeline panel once the plot board exists.
+task.defer(function()
+    for _ = 1, 20 do
+        task.wait(1)
+        if readSmart() then
+            break
+        end
+    end
+    updateSmartStatus()
+end)

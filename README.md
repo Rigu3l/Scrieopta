@@ -36,7 +36,9 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/sidneyy1/Scrieopta/ma
 
 ### Chicken Farm
 
-See [`Chicken Farm/`](Chicken%20Farm/) — main hub for Chicken Farm (PlaceId 137233438285284): Auto Deposit Eggs, Auto Collect Cash, Auto Walk to Collect, Auto Merge Chickens, Auto Buy Chickens (1/5/25/100/1000) and Auto Upgrade Sell Speed plus an Upgrade Once button. Commands go through `ReplicatedStorage.Paper.Remotes.__remotefunction`.
+See [`Chicken Farm/`](Chicken%20Farm/) — main hub for Chicken Farm (PlaceId 137233438285284): Auto Deposit Eggs, Auto Collect Cash, Auto Walk to Collect, Auto Merge Chickens, Auto Buy Chickens (1/5/25/100/1000), Smart Sell Speed with an Upgrade Once button, and the hitbox expansion test. Commands go through `ReplicatedStorage.Paper.Remotes.__remotefunction`.
+
+Smart Sell Speed keeps processing speed at or above a chosen percentage of the eggs queued for sale. It reads the plot board the game already updates (`Processing.Main.UI.PerSec` / `.Eggs`, and both `Buttons.UpgradeProcess*` buttons for price, gain and the green/red affordability colour), so it needs no `require` of game modules. Buys `+1 level`, or `x10` when the gap is wider than one level's gain and the x10 button is affordable, and stops at the purchase cap. Dry run is on by default.
 
 Direct loadstring (no router):
 
@@ -44,7 +46,7 @@ Direct loadstring (no router):
 loadstring(game:HttpGet("https://raw.githubusercontent.com/sidneyy1/Scrieopta/main/Chicken%20Farm/main.lua"))()
 ```
 
-Developer tools in the same folder: `remote_probe.lua` (logs remote calls), `collect_replay.lua` and `collect_sweep.lua` (Collect Egg id tests), `walk_loop.lua` (standalone waypoint walker).
+Developer tools in the same folder: `remote_probe.lua` (logs remote calls), `collect_replay.lua` and `collect_sweep.lua` (Collect Egg id tests), `walk_loop.lua` (standalone waypoint walker), `smart_sell.lua` (standalone Smart Sell Speed window, same logic, for running the sell pipeline without the rest of the hub).
 
 ## RemoteSpy (any game)
 
