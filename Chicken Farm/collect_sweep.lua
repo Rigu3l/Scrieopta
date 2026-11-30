@@ -35,6 +35,7 @@ end
 local sweep = {
     running = false,
     startId = 2492,
+    endId = 3000,
     base = 2492,
     span = 50,
     delay = 0.1,
@@ -47,6 +48,7 @@ local sweep = {
 local warnedMissing = false
 local loopThread = nil
 local statusParagraph = nil
+local autoToggle = nil
 
 local function resolveRemote()
     local paper = ReplicatedStorage:FindFirstChild("Paper")
@@ -67,10 +69,11 @@ local function updateStatus()
     statusParagraph:Set({
         Title = "Status",
         Content = string.format(
-            "fired: %d\nrange: %d .. %d\npass: %d/%d\nnext id: %d\nstate: %s",
+            "fired: %d\nrange: %d .. %d\nstop at: %d\npass: %d/%d\nnext id: %d\nstate: %s",
             sweep.fired,
             sweep.base,
             sweep.base + sweep.span - 1,
+            sweep.endId,
             sweep.pass,
             sweep.passes,
             sweep.base + sweep.offset,
@@ -134,6 +137,21 @@ local function advance()
     if sweep.pass > sweep.passes then
         sweep.pass = 1
         sweep.base = sweep.base + sweep.span
+
+        if sweep.base > sweep.endId then
+            sweep.running = false
+            task.defer(function()
+                if autoToggle then
+                    autoToggle:Set(false)
+                end
+                Rayfield:Notify({
+                    Title = "Sweep complete",
+                    Content = "reached " .. sweep.endId,
+                    Duration = 4,
+                    Image = 4483362458,
+                })
+            end)
+        end
     end
 end
 
@@ -205,6 +223,23 @@ MainTab:CreateInput({
     end,
 })
 
+MainTab:CreateInput({
+    Name = "Stop at id",
+    CurrentValue = tostring(sweep.endId),
+    PlaceholderText = "3000",
+    Callback = function(text)
+        local value = tonumber(text)
+
+        if value and value >= 0 and value < 1e15 then
+            sweep.endId = math.floor(value)
+            updateStatus()
+            return
+        end
+
+        warn("[chicken-farm-sweep] stop id must be a non-negative number")
+    end,
+})
+
 MainTab:CreateSlider({
     Name = "Span",
     Range = { 5, 200 },
@@ -244,13 +279,18 @@ MainTab:CreateSlider({
     end,
 })
 
-MainTab:CreateToggle({
+autoToggle = MainTab:CreateToggle({
     Name = "Auto Sweep",
     CurrentValue = false,
     Flag = "autoSweep",
     Callback = function(enabled)
         sweep.running = enabled
         if enabled then
+            if sweep.base > sweep.endId then
+                sweep.base = sweep.startId
+                sweep.pass = 1
+                sweep.offset = 0
+            end
             startLoop()
         else
             stopLoop()
