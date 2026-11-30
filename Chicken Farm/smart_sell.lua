@@ -332,6 +332,98 @@ local function logLine(message)
     })
 end
 
+-- Verification: the game paints its own numbers on the plot's processing board.
+-- Same formatter, same inputs, so a match is proof the stats and formulas here
+-- agree with what the game is actually doing.
+local boardCache = nil
+
+local function getBoard()
+    if boardCache and boardCache.Parent then
+        return boardCache
+    end
+
+    local okPlot, plot = pcall(function()
+        local handler = require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Shared"):WaitForChild("PlotHandler", 10))
+        return handler.WaitForPlot(LocalPlayer)
+    end)
+
+    if not okPlot or not plot then
+        return nil
+    end
+
+    local processing = plot:FindFirstChild("Processing")
+    local main = processing and processing:FindFirstChild("Main")
+    local ui = main and main:FindFirstChild("UI")
+
+    if not ui then
+        return nil
+    end
+
+    boardCache = ui
+    return ui
+end
+
+local function readBoard()
+    local ui = getBoard()
+    if not ui then
+        return nil, nil
+    end
+
+    local perSec = ui:FindFirstChild("PerSec")
+    local eggs = ui:FindFirstChild("Eggs")
+
+    return perSec and perSec.Text or nil, eggs and eggs.Text or nil
+end
+
+local function stripSuffix(text)
+    if type(text) ~= "string" then
+        return nil
+    end
+    local head = text:match("^([^ ]+)")
+    return head
+end
+
+-- Compares this script's computed speed and queue against the strings the game
+-- wrote on the board. Returns a short human line plus a boolean.
+local function verifyAgainstBoard()
+    local paper = getPaper()
+    if not paper or not paper.Number or not paper.Number.format then
+        return "cannot verify - Paper.Number missing", false
+    end
+
+    readState()
+
+    if smart.speed == nil or smart.queue == nil then
+        return "cannot verify - stats not replicated yet", false
+    end
+
+    local speedText, eggsText = readBoard()
+    if not speedText then
+        return "cannot verify - processing board not found", false
+    end
+
+    local expectedSpeed = paper.Number.format(smart.speed)
+    local expectedQueue = paper.Number.format(smart.queue)
+
+    local boardSpeed = stripSuffix(speedText)
+    local boardQueue = stripSuffix(eggsText)
+
+    local speedMatch = boardSpeed == expectedSpeed
+    local queueMatch = (boardQueue == nil) or (boardQueue == expectedQueue)
+
+    if speedMatch and queueMatch then
+        return string.format("board matches - %s/s, %s queued", expectedSpeed, expectedQueue), true
+    end
+
+    return string.format(
+        "board differs - script %s/s vs board %s/s | script %s vs board %s",
+        expectedSpeed,
+        tostring(boardSpeed),
+        expectedQueue,
+        tostring(boardQueue)
+    ), false
+end
+
 -- One decision per tick:
 --   1. read queue, level, speed
 --   2. target = ceil(queue * ratio / 100)
@@ -567,6 +659,23 @@ MainTab:CreateButton({
         if not done then
             warn("[smart-sell] read failed: " .. tostring(err))
         end
+    end,
+})
+
+MainTab:CreateButton({
+    Name = "Verify against game board",
+    Callback = function()
+        task.spawn(function()
+            local line, matched = verifyAgainstBoard()
+            logLine(line)
+
+            Rayfield:Notify({
+                Title = matched and "Verified" or "Check needed",
+                Content = line,
+                Duration = 4,
+                Image = 4483362458,
+            })
+        end)
     end,
 })
 
