@@ -11,6 +11,9 @@
 -- Eggs are collected by walking the waypoint loop (real touch collection), or
 -- by the Eggs tab: __remoteevent:FireServer("Collect Egg", uid), fired from a
 -- standing position, a walk-up, or a client-side pull of the egg itself.
+-- Obby 2x egg reward is claimed through __remotefunction too:
+--   InvokeServer("Claim Obby") -> ok, message, gated on the game's own
+--   workspace.Map.EggMultiplierPart.UI.ObbyCd.Available flag
 --
 -- Smart Sell Speed reads the plot board the game already updates, no require:
 --   workspace.Plots[LocalPlayer.Name].Processing.Main.UI.PerSec.Text  speed
@@ -724,6 +727,223 @@ local function stopEggCollect()
     updateEggStatus("stopped")
 end
 
+-- Obby 2x egg reward ---------------------------------------------------------
+-- workspace.Obby.ClaimReward is the gate; its own UI carries the truth:
+--   workspace.Map.EggMultiplierPart.UI.ObbyCd.Available.Enabled   gate is open
+--   workspace.Map.EggMultiplierPart.UI.ObbyCd.Text                countdown text
+-- The game claims through Paper.Network.InvokeServer -> __remotefunction:
+--   __remotefunction:InvokeServer("Claim Obby") -> ok, message
+-- The same Available flag is false while the Rebirth gate is locked, so nothing
+-- fires early.
+
+local OBBY_REACH = 8
+local OBBY_MIN_RETRY = 5
+
+local obby = {
+    running = false,
+    mode = "Fire",
+    interval = 2,
+    claims = 0,
+    tries = 0,
+    note = "idle",
+    gateText = nil,
+    lastResult = "none yet",
+    lastTryAt = -OBBY_MIN_RETRY,
+}
+
+local obbyThread = nil
+local obbyStatus = nil
+local obbyLog = nil
+
+local function updateObbyStatus(note)
+    if note then
+        obby.note = note
+    end
+
+    if not obbyStatus then
+        return
+    end
+
+    obbyStatus:Set({
+        Title = "Obby reward",
+        Content = string.format(
+            "mode: %s\nstate: %s\ngate: %s\nclaims: %d  tries: %d\n%s",
+            obby.mode,
+            obby.running and "running" or "stopped",
+            obby.gateText or "not read yet",
+            obby.claims,
+            obby.tries,
+            obby.note or "idle"
+        ),
+    })
+end
+
+local function logObby(message)
+    obby.lastResult = message
+
+    if obbyLog then
+        obbyLog:Set({
+            Title = "Last claim",
+            Content = message,
+        })
+    end
+end
+
+local function getObbyClaim()
+    local obbyFolder = workspace:FindFirstChild("Obby")
+    if not obbyFolder then
+        return nil
+    end
+
+    return obbyFolder:FindFirstChild("ClaimReward")
+end
+
+-- A missing or unreadable gate reads as closed, so a renamed folder never turns
+-- into a claim loop against the server.
+local function readObbyGate()
+    local claim = getObbyClaim()
+    if not claim then
+        return false, "workspace.Obby.ClaimReward not found"
+    end
+
+    local map = workspace:FindFirstChild("Map")
+    local multiplier = map and map:FindFirstChild("EggMultiplierPart")
+    local gui = multiplier and multiplier:FindFirstChild("UI")
+    local cooldown = gui and gui:FindFirstChild("ObbyCd")
+    local available = cooldown and cooldown:FindFirstChild("Available")
+
+    if not available then
+        return false, "obby cooldown label not found"
+    end
+
+    local read, open = pcall(function()
+        return available.Enabled
+    end)
+
+    if not read then
+        return false, "obby gate unreadable"
+    end
+
+    local text = cooldown.Text
+    if text == nil or text == "" then
+        text = open and "available" or "on cooldown"
+    end
+
+    return open == true, text
+end
+
+local function invokeClaimObby()
+    local remote = resolveRemote()
+
+    if not remote then
+        return false, "remote missing"
+    end
+
+    local called, ok, message = pcall(function()
+        return remote:InvokeServer("Claim Obby")
+    end)
+
+    if not called then
+        return false, "invoke failed: " .. tostring(ok)
+    end
+
+    if ok then
+        return true, tostring(message or "claimed")
+    end
+
+    return false, tostring(message or "rejected")
+end
+
+-- Walk mode: close the distance with real movement, for a server that checks
+-- where the claim came from instead of trusting the remote alone.
+local function walkToObbyReward()
+    local humanoid, root = getHumanoid()
+    local claim = getObbyClaim()
+
+    if not humanoid or not root or not claim then
+        return false
+    end
+
+    local hitbox = claim:FindFirstChild("Hitbox")
+    if not hitbox or not hitbox:IsA("BasePart") then
+        return false
+    end
+
+    if (root.Position - hitbox.Position).Magnitude <= OBBY_REACH then
+        humanoid:MoveTo(root.Position)
+        return true
+    end
+
+    humanoid:MoveTo(hitbox.Position)
+    return false
+end
+
+local function obbyTick(force)
+    local open, text = readObbyGate()
+    obby.gateText = text
+
+    if not open then
+        updateObbyStatus(text)
+        return
+    end
+
+    if obby.mode == "Walk" and not walkToObbyReward() then
+        updateObbyStatus("walking to the obby reward")
+        return
+    end
+
+    if not force and os.clock() - obby.lastTryAt < OBBY_MIN_RETRY then
+        updateObbyStatus("gate open - waiting out the retry floor")
+        return
+    end
+
+    obby.lastTryAt = os.clock()
+    obby.tries = obby.tries + 1
+
+    local ok, message = invokeClaimObby()
+
+    if ok then
+        obby.claims = obby.claims + 1
+        logObby(string.format("#%d claimed - %s", obby.claims, message))
+        updateObbyStatus("claimed - " .. message)
+    else
+        logObby(string.format("#%d rejected - %s", obby.tries, message))
+        updateObbyStatus("claim rejected - " .. message)
+    end
+end
+
+local function startObby()
+    if obbyThread then
+        return
+    end
+
+    obby.running = true
+
+    obbyThread = task.spawn(function()
+        while obby.running do
+            local done, err = pcall(obbyTick)
+
+            if not done then
+                warnOnce("obby-tick", "obby tick failed: " .. tostring(err))
+            end
+
+            task.wait(obby.interval)
+        end
+
+        obbyThread = nil
+    end)
+end
+
+local function stopObby()
+    obby.running = false
+
+    if obbyThread then
+        pcall(task.cancel, obbyThread)
+        obbyThread = nil
+    end
+
+    updateObbyStatus("stopped")
+end
 local function removeHitbox()
     if hitboxPart then
         pcall(function()
@@ -1531,11 +1751,84 @@ EggTab:CreateButton({
     end,
 })
 
+EggTab:CreateSection("Obby reward")
+
+obbyStatus = EggTab:CreateParagraph({
+    Title = "Obby reward",
+    Content = "idle",
+})
+
+obbyLog = EggTab:CreateParagraph({
+    Title = "Last claim",
+    Content = "none yet",
+})
+
+EggTab:CreateToggle({
+    Name = "Auto Claim 2x Egg Reward (Obby)",
+    CurrentValue = false,
+    Flag = "obbyClaim",
+    Callback = function(enabled)
+        if enabled then
+            startObby()
+        else
+            stopObby()
+        end
+
+        Rayfield:Notify({
+            Title = "Auto Claim Obby",
+            Content = string.format("%s - %s mode", enabled and "on" or "stopped", obby.mode),
+            Duration = 2,
+            Image = 4483362458,
+        })
+    end,
+})
+
+EggTab:CreateDropdown({
+    Name = "Obby claim mode",
+    Options = { "Fire (claim anywhere)", "Walk (walk to the obby first)" },
+    CurrentOption = { "Fire (claim anywhere)" },
+    Flag = "obbyMode",
+    Callback = function(options)
+        local pick = options[1] or ""
+
+        if pick:find("Walk") then
+            obby.mode = "Walk"
+        else
+            obby.mode = "Fire"
+        end
+
+        updateObbyStatus()
+    end,
+})
+
+EggTab:CreateSlider({
+    Name = "Obby check interval",
+    Range = { 0.5, 10 },
+    Increment = 0.5,
+    Suffix = "s",
+    CurrentValue = obby.interval,
+    Flag = "obbyInterval",
+    Callback = function(value)
+        obby.interval = value
+    end,
+})
+
+EggTab:CreateButton({
+    Name = "Claim obby now",
+    Callback = function()
+        local done, err = pcall(obbyTick, true)
+
+        if not done then
+            warn("[chicken-farm-main] obby claim failed: " .. tostring(err))
+        end
+    end,
+})
 SessionTab:CreateSection("Session")
 
 local function teardown()
     stopWalking()
     stopEggCollect()
+    stopObby()
     stopSmart()
     removeHitbox()
 
@@ -1570,9 +1863,10 @@ shared.ChickenFarmMain = {
     state = state,
     smart = smart,
     egg = egg,
+    obby = obby,
 }
 
-print("[chicken-farm-main] loaded - tabs: Farm | Movement | Eggs | Session")
+print("[chicken-farm-main] loaded - tabs: Farm | Movement | Eggs | Session, obby claim ready")
 
 -- Paint the pipeline panel once the plot board exists.
 task.defer(function()
