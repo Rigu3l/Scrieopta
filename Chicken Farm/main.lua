@@ -1091,11 +1091,14 @@ local Window = Rayfield:CreateWindow({
     KeySystem = false,
 })
 
-local MainTab = Window:CreateTab("Farm", 4483362458)
+local FarmTab = Window:CreateTab("Farm", 4483362458)
+local MoveTab = Window:CreateTab("Movement")
+local EggTab = Window:CreateTab("Eggs")
+local SessionTab = Window:CreateTab("Session")
 
-MainTab:CreateSection("Loops")
+FarmTab:CreateSection("Loops")
 
-MainTab:CreateSlider({
+FarmTab:CreateSlider({
     Name = "Loop interval",
     Range = { 0.2, 2 },
     Increment = 0.1,
@@ -1108,7 +1111,7 @@ MainTab:CreateSlider({
 })
 
 local function createLoopToggle(title, key, buildArgs)
-    return MainTab:CreateToggle({
+    return FarmTab:CreateToggle({
         Name = title,
         CurrentValue = false,
         Flag = key,
@@ -1140,14 +1143,14 @@ createLoopToggle("Auto Collect Cash", "collectCash", function()
     return "Collect Cash"
 end)
 
-MainTab:CreateSection("Chickens")
+FarmTab:CreateSection("Chickens")
 
 local amountOptions = {}
 for _, amount in ipairs(BUY_AMOUNTS) do
     amountOptions[#amountOptions + 1] = tostring(amount)
 end
 
-MainTab:CreateDropdown({
+FarmTab:CreateDropdown({
     Name = "Buy amount",
     Options = amountOptions,
     CurrentOption = { tostring(state.buyAmount) },
@@ -1169,9 +1172,9 @@ createLoopToggle("Auto Merge Chickens", "mergeChickens", function()
     return "Merge Chickens"
 end)
 
-MainTab:CreateSection("Sell speed")
+FarmTab:CreateSection("Sell speed")
 
-MainTab:CreateButton({
+FarmTab:CreateButton({
     Name = "Upgrade Once",
     Callback = function()
         local upgraded = invokeCommand("Upgrade Process Level")
@@ -1185,17 +1188,17 @@ MainTab:CreateButton({
     end,
 })
 
-smartStatus = MainTab:CreateParagraph({
+smartStatus = FarmTab:CreateParagraph({
     Title = "Sell pipeline",
     Content = "reading...",
 })
 
-smartLog = MainTab:CreateParagraph({
+smartLog = FarmTab:CreateParagraph({
     Title = "Last actions",
     Content = "none yet",
 })
 
-MainTab:CreateToggle({
+FarmTab:CreateToggle({
     Name = "Smart Sell Speed",
     CurrentValue = false,
     Flag = "smartSell",
@@ -1219,7 +1222,7 @@ MainTab:CreateToggle({
     end,
 })
 
-MainTab:CreateSlider({
+FarmTab:CreateSlider({
     Name = "Target ratio",
     Range = { 1, 50 },
     Increment = 1,
@@ -1232,7 +1235,7 @@ MainTab:CreateSlider({
     end,
 })
 
-MainTab:CreateSlider({
+FarmTab:CreateSlider({
     Name = "Purchase cap",
     Range = { 1, 200 },
     Increment = 1,
@@ -1245,7 +1248,7 @@ MainTab:CreateSlider({
     end,
 })
 
-MainTab:CreateToggle({
+FarmTab:CreateToggle({
     Name = "Dry run (no purchases)",
     CurrentValue = true,
     Flag = "smartDryRun",
@@ -1255,7 +1258,7 @@ MainTab:CreateToggle({
     end,
 })
 
-MainTab:CreateButton({
+FarmTab:CreateButton({
     Name = "Read pipeline now",
     Callback = function()
         local done, err = pcall(smartTick)
@@ -1265,7 +1268,7 @@ MainTab:CreateButton({
     end,
 })
 
-MainTab:CreateButton({
+FarmTab:CreateButton({
     Name = "Reset purchase count",
     Callback = function()
         smart.purchases = 0
@@ -1273,14 +1276,14 @@ MainTab:CreateButton({
     end,
 })
 
-MainTab:CreateSection("Walk")
+MoveTab:CreateSection("Walk")
 
-walkStatus = MainTab:CreateParagraph({
+walkStatus = MoveTab:CreateParagraph({
     Title = "Walk status",
     Content = "idle",
 })
 
-MainTab:CreateSlider({
+MoveTab:CreateSlider({
     Name = "Pause between points",
     Range = { 0, 2 },
     Increment = 0.1,
@@ -1292,7 +1295,7 @@ MainTab:CreateSlider({
     end,
 })
 
-MainTab:CreateToggle({
+MoveTab:CreateToggle({
     Name = "Auto Walk to Collect",
     CurrentValue = false,
     Flag = "walking",
@@ -1314,9 +1317,9 @@ MainTab:CreateToggle({
     end,
 })
 
-MainTab:CreateSection("Hitbox")
+MoveTab:CreateSection("Hitbox")
 
-MainTab:CreateSlider({
+MoveTab:CreateSlider({
     Name = "Hitbox size",
     Range = { 5, 100 },
     Increment = 5,
@@ -1331,7 +1334,7 @@ MainTab:CreateSlider({
     end,
 })
 
-MainTab:CreateToggle({
+MoveTab:CreateToggle({
     Name = "Expand Hitbox (test)",
     CurrentValue = false,
     Flag = "hitboxEnabled",
@@ -1362,19 +1365,19 @@ LocalPlayer.CharacterAdded:Connect(function()
     end
 end)
 
-MainTab:CreateSection("Eggs")
+EggTab:CreateSection("Eggs")
 
-eggStatus = MainTab:CreateParagraph({
+eggStatus = EggTab:CreateParagraph({
     Title = "Egg collector",
     Content = "idle",
 })
 
-eggLog = MainTab:CreateParagraph({
+eggLog = EggTab:CreateParagraph({
     Title = "Last collect",
     Content = "none yet",
 })
 
-MainTab:CreateToggle({
+EggTab:CreateToggle({
     Name = "Auto Collect Eggs",
     CurrentValue = false,
     Flag = "eggCollect",
@@ -1394,7 +1397,7 @@ MainTab:CreateToggle({
     end,
 })
 
-MainTab:CreateDropdown({
+EggTab:CreateDropdown({
     Name = "Reach mode",
     Options = { "Fire (no movement)", "Walk (move to egg)", "Pull (egg to you)" },
     CurrentOption = { "Walk (move to egg)" },
@@ -1414,7 +1417,7 @@ MainTab:CreateDropdown({
     end,
 })
 
-MainTab:CreateSlider({
+EggTab:CreateSlider({
     Name = "Collect delay",
     Range = { 0.05, 1 },
     Increment = 0.05,
@@ -1426,7 +1429,7 @@ MainTab:CreateSlider({
     end,
 })
 
-MainTab:CreateSlider({
+EggTab:CreateSlider({
     Name = "Max reach",
     Range = { 5, 500 },
     Increment = 5,
@@ -1438,7 +1441,7 @@ MainTab:CreateSlider({
     end,
 })
 
-MainTab:CreateSlider({
+EggTab:CreateSlider({
     Name = "Walk stop distance",
     Range = { 1, 8 },
     Increment = 0.5,
@@ -1450,7 +1453,7 @@ MainTab:CreateSlider({
     end,
 })
 
-MainTab:CreateSlider({
+EggTab:CreateSlider({
     Name = "Walk timeout",
     Range = { 2, 20 },
     Increment = 1,
@@ -1462,9 +1465,9 @@ MainTab:CreateSlider({
     end,
 })
 
-MainTab:CreateSection("Egg filters")
+EggTab:CreateSection("Egg filters")
 
-MainTab:CreateToggle({
+EggTab:CreateToggle({
     Name = "Skip lucky blocks",
     CurrentValue = true,
     Flag = "eggSkipLucky",
@@ -1473,7 +1476,7 @@ MainTab:CreateToggle({
     end,
 })
 
-MainTab:CreateToggle({
+EggTab:CreateToggle({
     Name = "Skip weather eggs",
     CurrentValue = false,
     Flag = "eggSkipWeather",
@@ -1482,7 +1485,7 @@ MainTab:CreateToggle({
     end,
 })
 
-MainTab:CreateToggle({
+EggTab:CreateToggle({
     Name = "Hide egg locally after firing",
     CurrentValue = true,
     Flag = "eggDestroyLocal",
@@ -1491,7 +1494,7 @@ MainTab:CreateToggle({
     end,
 })
 
-MainTab:CreateToggle({
+EggTab:CreateToggle({
     Name = "Server accept probe",
     CurrentValue = true,
     Flag = "eggVerify",
@@ -1501,7 +1504,7 @@ MainTab:CreateToggle({
     end,
 })
 
-MainTab:CreateButton({
+EggTab:CreateButton({
     Name = "Reset counters",
     Callback = function()
         egg.sent, egg.ok, egg.no = 0, 0, 0
@@ -1509,7 +1512,7 @@ MainTab:CreateButton({
     end,
 })
 
-MainTab:CreateButton({
+EggTab:CreateButton({
     Name = "Probe one egg now",
     Callback = function()
         local humanoid, root = getHumanoid()
@@ -1528,7 +1531,7 @@ MainTab:CreateButton({
     end,
 })
 
-MainTab:CreateSection("Session")
+SessionTab:CreateSection("Session")
 
 local function teardown()
     stopWalking()
@@ -1557,7 +1560,7 @@ local function teardown()
     end
 end
 
-MainTab:CreateButton({
+SessionTab:CreateButton({
     Name = "Unload UI",
     Callback = teardown,
 })
@@ -1569,7 +1572,7 @@ shared.ChickenFarmMain = {
     egg = egg,
 }
 
-print("[chicken-farm-main] loaded - Farm tab, eggs section ready")
+print("[chicken-farm-main] loaded - tabs: Farm | Movement | Eggs | Session")
 
 -- Paint the pipeline panel once the plot board exists.
 task.defer(function()
