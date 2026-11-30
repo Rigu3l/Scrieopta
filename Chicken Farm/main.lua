@@ -8,7 +8,9 @@
 --   InvokeServer("Buy Chickens", amount)    auto buy loop, amount 1/5/25/100/1000
 --   InvokeServer("Upgrade Process Level")   Upgrade Once + Smart Sell Speed
 --   InvokeServer("Upgrade Process Level x10") Smart Sell Speed, rebirth >= 1
--- Eggs are collected by walking the waypoint loop (real touch collection).
+-- Eggs are collected by walking the waypoint loop (real touch collection), or
+-- by the Eggs tab: __remoteevent:FireServer("Collect Egg", uid), fired from a
+-- standing position, a walk-up, or a client-side pull of the egg itself.
 --
 -- Smart Sell Speed reads the plot board the game already updates, no require:
 --   workspace.Plots[LocalPlayer.Name].Processing.Main.UI.PerSec.Text  speed
@@ -292,6 +294,434 @@ local function stopWalking()
 
     stopMovement()
     updateWalkStatus("idle")
+end
+
+-- Egg collection -------------------------------------------------------------
+-- Eggs sit in workspace.Eggs as Models named with the uid the server wants back:
+--   __remoteevent:FireServer("Collect Egg", egg.Name)
+-- Attributes on each egg: Tier (always), Type 1 Normal .. 5 Void, Gems, Limited,
+-- Weather, and LuckyBlock on dropped lucky blocks (those get skipped).
+-- Mode decides how the gap between you and the egg gets closed:
+--   Fire - no movement at all, valid when the server trusts the uid alone
+--   Walk - Humanoid:MoveTo, valid under distance or line-of-sight checks
+--   Pull - egg pivoted onto the character, client side only
+
+local EGG_PRIORITY = { [1] = 1, [2] = 2, [3] = 3, [4] = 4, [5] = 5 }
+local EGG_PROBE_STATS = { "EggsProcessing", "EggsCollected", "TotalEggs", "Cash" }
+local EGG_TYPE_NAMES = { [1] = "Normal", [2] = "Golden", [3] = "Diamond", [4] = "Rainbow", [5] = "Void" }
+
+local egg = {
+    running = false,
+    mode = "Walk",
+    reach = 250,
+    walkStop = 2.5,
+    walkTimeout = 5,
+    repath = 0.4,
+    delay = 0.07,
+    ignoreLucky = true,
+    ignoreWeather = false,
+    destroyLocal = true,
+    verify = true,
+    verifyDelay = 0.45,
+    sent = 0,
+    ok = 0,
+    no = 0,
+    note = "idle",
+}
+
+local eggThread = nil
+local eggStatus = nil
+local eggLog = nil
+local eggWalkTarget = nil
+local eggWalkStarted = 0
+local eggLastFire = 0
+local eggSkip = {}
+local eggStats = nil
+
+local function updateEggStatus(note)
+    if note then
+        egg.note = note
+    end
+
+    if not eggStatus then
+        return
+    end
+
+    eggStatus:Set({
+        Title = "Egg collector",
+        Content = string.format(
+            "mode: %s\nstate: %s\nsent: %d  ok: %d  no: %d\nstats probe: %s\n%s",
+            egg.mode,
+            egg.running and "running" or "stopped",
+            egg.sent,
+            egg.ok,
+            egg.no,
+            eggStats and "on" or (eggStats == false and "n/a" or "not loaded"),
+            egg.note or "idle"
+        ),
+    })
+end
+
+local function logEgg(message)
+    if not eggLog then
+        return
+    end
+
+    eggLog:Set({
+        Title = "Last collect",
+        Content = message,
+    })
+end
+
+local function resolveEggRemote()
+    local paper = ReplicatedStorage:FindFirstChild("Paper")
+    local remotes = paper and paper:FindFirstChild("Remotes")
+    local remote = remotes and remotes:FindFirstChild("__remoteevent")
+
+    if remote and remote:IsA("RemoteEvent") then
+        return remote
+    end
+    return nil
+end
+
+-- require(Paper) works in Studio; executors usually refuse it with a capability
+-- error, so a failed load turns the probe off instead of the collector.
+local function loadEggStats()
+    if eggStats ~= nil then
+        return eggStats or nil
+    end
+
+    local paper = ReplicatedStorage:FindFirstChild("Paper")
+    if not paper then
+        return nil
+    end
+
+    local loaded, module = pcall(require, paper)
+
+    if loaded and type(module) == "table" and module.Stats then
+        eggStats = module.Stats
+        return eggStats
+    end
+
+    eggStats = false
+    return nil
+end
+
+local function eggSnapshot()
+    local snapshot = {}
+    local stats = loadEggStats()
+
+    if not stats then
+        return snapshot
+    end
+
+    for _, name in ipairs(EGG_PROBE_STATS) do
+        local read, value = pcall(stats.GetValue, stats, name)
+        if read and type(value) == "number" then
+            snapshot[name] = value
+        end
+    end
+
+    return snapshot
+end
+
+local function eggVerify(before)
+    if not egg.verify or next(before) == nil then
+        return
+    end
+
+    task.delay(egg.verifyDelay, function()
+        local after = eggSnapshot()
+
+        for name, value in pairs(before) do
+            if after[name] and after[name] ~= value then
+                egg.ok = egg.ok + 1
+                updateEggStatus()
+                return
+            end
+        end
+
+        egg.no = egg.no + 1
+        updateEggStatus()
+    end)
+end
+
+local function getEggFolder()
+    return workspace:FindFirstChild("Eggs")
+end
+
+local function getEggPosition(model)
+    local part = model.PrimaryPart or model:FindFirstChild("Hitbox")
+
+    if not part then
+        part = model:FindFirstChild("Hitbox", true)
+    end
+
+    if part and part:IsA("BasePart") then
+        return part.Position
+    end
+
+    local read, pivot = pcall(function()
+        return model:GetPivot()
+    end)
+
+    if read and pivot then
+        return pivot.Position
+    end
+
+    return nil
+end
+
+local function isEligibleEgg(model)
+    if not model:IsA("Model") then
+        return false
+    end
+
+    if model:GetAttribute("Tier") == nil then
+        return false
+    end
+
+    if egg.ignoreLucky and model:GetAttribute("LuckyBlock") ~= nil then
+        return false
+    end
+
+    if egg.ignoreWeather and model:GetAttribute("Weather") ~= nil then
+        return false
+    end
+
+    return eggSkip[model] == nil
+end
+
+-- Rarest first, nearest first inside a rarity band.
+local function eggScan(root, reach)
+    local folder = getEggFolder()
+    if not folder then
+        return {}
+    end
+
+    local candidates = {}
+
+    for _, model in ipairs(folder:GetChildren()) do
+        if isEligibleEgg(model) then
+            local position = getEggPosition(model)
+
+            if position then
+                local distance = (root.Position - position).Magnitude
+
+                if distance <= reach then
+                    candidates[#candidates + 1] = {
+                        model = model,
+                        position = position,
+                        distance = distance,
+                        priority = EGG_PRIORITY[model:GetAttribute("Type") or 1] or 1,
+                    }
+                end
+            end
+        end
+    end
+
+    table.sort(candidates, function(a, b)
+        if a.priority ~= b.priority then
+            return a.priority > b.priority
+        end
+        return a.distance < b.distance
+    end)
+
+    return candidates
+end
+
+local function skipEgg(model, seconds)
+    eggSkip[model] = true
+
+    task.delay(seconds or 15, function()
+        eggSkip[model] = nil
+    end)
+end
+
+local function fireEgg(model)
+    local remote = resolveEggRemote()
+
+    if not remote then
+        warnOnce("egg-remote", "__remoteevent not found; retrying")
+        return false
+    end
+
+    local before = eggSnapshot()
+
+    local sent, err = pcall(function()
+        remote:FireServer("Collect Egg", model.Name)
+    end)
+
+    if not sent then
+        warnOnce("egg-fire", "Collect Egg failed: " .. tostring(err))
+        return false
+    end
+
+    eggLastFire = os.clock()
+    egg.sent = egg.sent + 1
+
+    logEgg(string.format(
+        "%s egg (tier %s) - %s",
+        EGG_TYPE_NAMES[model:GetAttribute("Type") or 1] or "Normal",
+        tostring(model:GetAttribute("Tier")),
+        model.Name
+    ))
+
+    eggVerify(before)
+
+    if egg.destroyLocal then
+        pcall(function()
+            model:Destroy()
+        end)
+    end
+
+    updateEggStatus()
+    return true
+end
+
+-- Fire: no movement. Correct if the server trusts the uid alone.
+local function eggFireStep(root)
+    local target = eggScan(root, math.huge)[1]
+
+    if not target then
+        updateEggStatus("no eggs up")
+        return false
+    end
+
+    fireEgg(target.model)
+    return true
+end
+
+-- Walk: legit travel. Correct if the server checks distance or line of sight.
+local function eggWalkStep(root, humanoid)
+    local target = eggScan(root, egg.reach)[1]
+
+    if not target then
+        eggWalkTarget = nil
+        updateEggStatus("no eggs in reach")
+        return false
+    end
+
+    if target.distance <= egg.walkStop then
+        humanoid:MoveTo(root.Position)
+        eggWalkTarget = nil
+        fireEgg(target.model)
+        return true
+    end
+
+    if eggWalkTarget ~= target.model or os.clock() - eggWalkStarted > egg.repath then
+        eggWalkTarget = target.model
+        eggWalkStarted = os.clock()
+        humanoid:MoveTo(target.position)
+
+        updateEggStatus(string.format(
+            "walking to %s egg, %d studs",
+            EGG_TYPE_NAMES[target.model:GetAttribute("Type") or 1] or "Normal",
+            math.floor(target.distance)
+        ))
+    end
+
+    if os.clock() - eggWalkStarted > egg.walkTimeout then
+        skipEgg(target.model)
+        eggWalkTarget = nil
+        updateEggStatus("egg unreachable, skipped")
+    end
+
+    return true
+end
+
+-- Pull: bring the egg to you. Client-side pivot of a client-owned model.
+local function eggPullStep(root, humanoid)
+    local target = eggScan(root, egg.reach)[1]
+
+    if not target then
+        updateEggStatus("no eggs in reach")
+        return false
+    end
+
+    if target.distance > egg.walkStop then
+        local moved = pcall(function()
+            target.model:PivotTo(CFrame.new(root.Position + Vector3.new(0, 1.5, 0)))
+        end)
+
+        if not moved then
+            skipEgg(target.model)
+            updateEggStatus("egg pull failed, skipped")
+            return true
+        end
+
+        task.wait(0.12)
+    end
+
+    -- The game's own Touched handler usually fires here too; the uid is consumed
+    -- once server-side, so a duplicate fire is a no-op.
+    fireEgg(target.model)
+    return true
+end
+
+local function eggTick()
+    local humanoid, root = getHumanoid()
+
+    if not humanoid or not root or humanoid.Health <= 0 then
+        updateEggStatus("waiting for character")
+        return false
+    end
+
+    if egg.mode == "Walk" and state.walking then
+        updateEggStatus("paused - Auto Walk owns movement")
+        return false
+    end
+
+    local pause = egg.delay - (os.clock() - eggLastFire)
+    if pause > 0 then
+        task.wait(pause)
+        return true
+    end
+
+    if egg.mode == "Fire" then
+        return eggFireStep(root)
+    end
+
+    if egg.mode == "Pull" then
+        return eggPullStep(root, humanoid)
+    end
+
+    return eggWalkStep(root, humanoid)
+end
+
+local function startEggCollect()
+    if eggThread then
+        return
+    end
+
+    egg.running = true
+
+    eggThread = task.spawn(function()
+        while egg.running do
+            local ran, busy = pcall(eggTick)
+
+            if not ran then
+                warnOnce("egg-tick", "egg tick failed: " .. tostring(busy))
+                task.wait(0.25)
+            elseif not busy then
+                task.wait(0.15)
+            end
+        end
+
+        eggThread = nil
+    end)
+end
+
+local function stopEggCollect()
+    egg.running = false
+
+    if eggThread then
+        pcall(task.cancel, eggThread)
+        eggThread = nil
+    end
+
+    eggWalkTarget = nil
+    updateEggStatus("stopped")
 end
 
 local function removeHitbox()
@@ -932,10 +1362,179 @@ LocalPlayer.CharacterAdded:Connect(function()
     end
 end)
 
+local EggTab = Window:CreateTab("Eggs", 4483362458)
+
+EggTab:CreateSection("Collection")
+
+eggStatus = EggTab:CreateParagraph({
+    Title = "Egg collector",
+    Content = "idle",
+})
+
+eggLog = EggTab:CreateParagraph({
+    Title = "Last collect",
+    Content = "none yet",
+})
+
+EggTab:CreateToggle({
+    Name = "Auto Collect Eggs",
+    CurrentValue = false,
+    Flag = "eggCollect",
+    Callback = function(enabled)
+        if enabled then
+            startEggCollect()
+        else
+            stopEggCollect()
+        end
+
+        Rayfield:Notify({
+            Title = "Auto Collect Eggs",
+            Content = string.format("%s - %s mode", enabled and "on" or "stopped", egg.mode),
+            Duration = 2,
+            Image = 4483362458,
+        })
+    end,
+})
+
+EggTab:CreateDropdown({
+    Name = "Reach mode",
+    Options = { "Fire (no movement)", "Walk (move to egg)", "Pull (egg to you)" },
+    CurrentOption = { "Walk (move to egg)" },
+    Flag = "eggMode",
+    Callback = function(options)
+        local pick = options[1] or ""
+
+        if pick:find("Fire") then
+            egg.mode = "Fire"
+        elseif pick:find("Pull") then
+            egg.mode = "Pull"
+        else
+            egg.mode = "Walk"
+        end
+
+        updateEggStatus()
+    end,
+})
+
+EggTab:CreateSlider({
+    Name = "Collect delay",
+    Range = { 0.05, 1 },
+    Increment = 0.05,
+    Suffix = "s",
+    CurrentValue = egg.delay,
+    Flag = "eggDelay",
+    Callback = function(value)
+        egg.delay = value
+    end,
+})
+
+EggTab:CreateSlider({
+    Name = "Max reach",
+    Range = { 5, 500 },
+    Increment = 5,
+    Suffix = "studs",
+    CurrentValue = egg.reach,
+    Flag = "eggReach",
+    Callback = function(value)
+        egg.reach = math.floor(value)
+    end,
+})
+
+EggTab:CreateSlider({
+    Name = "Walk stop distance",
+    Range = { 1, 8 },
+    Increment = 0.5,
+    Suffix = "studs",
+    CurrentValue = egg.walkStop,
+    Flag = "eggWalkStop",
+    Callback = function(value)
+        egg.walkStop = value
+    end,
+})
+
+EggTab:CreateSlider({
+    Name = "Walk timeout",
+    Range = { 2, 20 },
+    Increment = 1,
+    Suffix = "s",
+    CurrentValue = egg.walkTimeout,
+    Flag = "eggWalkTimeout",
+    Callback = function(value)
+        egg.walkTimeout = math.floor(value)
+    end,
+})
+
+EggTab:CreateSection("Filters")
+
+EggTab:CreateToggle({
+    Name = "Skip lucky blocks",
+    CurrentValue = true,
+    Flag = "eggSkipLucky",
+    Callback = function(enabled)
+        egg.ignoreLucky = enabled
+    end,
+})
+
+EggTab:CreateToggle({
+    Name = "Skip weather eggs",
+    CurrentValue = false,
+    Flag = "eggSkipWeather",
+    Callback = function(enabled)
+        egg.ignoreWeather = enabled
+    end,
+})
+
+EggTab:CreateToggle({
+    Name = "Hide egg locally after firing",
+    CurrentValue = true,
+    Flag = "eggDestroyLocal",
+    Callback = function(enabled)
+        egg.destroyLocal = enabled
+    end,
+})
+
+EggTab:CreateToggle({
+    Name = "Server accept probe",
+    CurrentValue = true,
+    Flag = "eggVerify",
+    Callback = function(enabled)
+        egg.verify = enabled
+        updateEggStatus()
+    end,
+})
+
+EggTab:CreateButton({
+    Name = "Reset counters",
+    Callback = function()
+        egg.sent, egg.ok, egg.no = 0, 0, 0
+        updateEggStatus()
+    end,
+})
+
+EggTab:CreateButton({
+    Name = "Probe one egg now",
+    Callback = function()
+        local humanoid, root = getHumanoid()
+        if not root then
+            return
+        end
+
+        local target = eggScan(root, math.huge)[1]
+
+        if not target then
+            logEgg("no eggs up to probe")
+            return
+        end
+
+        fireEgg(target.model)
+    end,
+})
+
 MainTab:CreateSection("Session")
 
 local function teardown()
     stopWalking()
+    stopEggCollect()
     stopSmart()
     removeHitbox()
 
@@ -969,6 +1568,7 @@ shared.ChickenFarmMain = {
     destroy = teardown,
     state = state,
     smart = smart,
+    egg = egg,
 }
 
 -- Paint the pipeline panel once the plot board exists.
