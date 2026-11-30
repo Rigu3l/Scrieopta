@@ -23,7 +23,7 @@ local GAMES = {
 	[137233438285284] = { -- Chicken Farm (Skandi Studios) - UniverseId 10209534490
 		name = "Chicken Farm",
 		universeId = 10209534490,
-		file = "Chicken Farm/chicken_farm_auto.lua",
+		file = "Chicken Farm/main.lua",
 	},
 	-- Example for the next game:
 	-- [1234567890] = {
