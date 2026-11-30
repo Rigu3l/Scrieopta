@@ -1362,21 +1362,19 @@ LocalPlayer.CharacterAdded:Connect(function()
     end
 end)
 
-local EggTab = Window:CreateTab("Eggs", 4483362458)
+MainTab:CreateSection("Eggs")
 
-EggTab:CreateSection("Collection")
-
-eggStatus = EggTab:CreateParagraph({
+eggStatus = MainTab:CreateParagraph({
     Title = "Egg collector",
     Content = "idle",
 })
 
-eggLog = EggTab:CreateParagraph({
+eggLog = MainTab:CreateParagraph({
     Title = "Last collect",
     Content = "none yet",
 })
 
-EggTab:CreateToggle({
+MainTab:CreateToggle({
     Name = "Auto Collect Eggs",
     CurrentValue = false,
     Flag = "eggCollect",
@@ -1396,7 +1394,7 @@ EggTab:CreateToggle({
     end,
 })
 
-EggTab:CreateDropdown({
+MainTab:CreateDropdown({
     Name = "Reach mode",
     Options = { "Fire (no movement)", "Walk (move to egg)", "Pull (egg to you)" },
     CurrentOption = { "Walk (move to egg)" },
@@ -1416,7 +1414,7 @@ EggTab:CreateDropdown({
     end,
 })
 
-EggTab:CreateSlider({
+MainTab:CreateSlider({
     Name = "Collect delay",
     Range = { 0.05, 1 },
     Increment = 0.05,
@@ -1428,7 +1426,7 @@ EggTab:CreateSlider({
     end,
 })
 
-EggTab:CreateSlider({
+MainTab:CreateSlider({
     Name = "Max reach",
     Range = { 5, 500 },
     Increment = 5,
@@ -1440,7 +1438,7 @@ EggTab:CreateSlider({
     end,
 })
 
-EggTab:CreateSlider({
+MainTab:CreateSlider({
     Name = "Walk stop distance",
     Range = { 1, 8 },
     Increment = 0.5,
@@ -1452,7 +1450,7 @@ EggTab:CreateSlider({
     end,
 })
 
-EggTab:CreateSlider({
+MainTab:CreateSlider({
     Name = "Walk timeout",
     Range = { 2, 20 },
     Increment = 1,
@@ -1464,9 +1462,9 @@ EggTab:CreateSlider({
     end,
 })
 
-EggTab:CreateSection("Filters")
+MainTab:CreateSection("Egg filters")
 
-EggTab:CreateToggle({
+MainTab:CreateToggle({
     Name = "Skip lucky blocks",
     CurrentValue = true,
     Flag = "eggSkipLucky",
@@ -1475,7 +1473,7 @@ EggTab:CreateToggle({
     end,
 })
 
-EggTab:CreateToggle({
+MainTab:CreateToggle({
     Name = "Skip weather eggs",
     CurrentValue = false,
     Flag = "eggSkipWeather",
@@ -1484,7 +1482,7 @@ EggTab:CreateToggle({
     end,
 })
 
-EggTab:CreateToggle({
+MainTab:CreateToggle({
     Name = "Hide egg locally after firing",
     CurrentValue = true,
     Flag = "eggDestroyLocal",
@@ -1493,7 +1491,7 @@ EggTab:CreateToggle({
     end,
 })
 
-EggTab:CreateToggle({
+MainTab:CreateToggle({
     Name = "Server accept probe",
     CurrentValue = true,
     Flag = "eggVerify",
@@ -1503,7 +1501,7 @@ EggTab:CreateToggle({
     end,
 })
 
-EggTab:CreateButton({
+MainTab:CreateButton({
     Name = "Reset counters",
     Callback = function()
         egg.sent, egg.ok, egg.no = 0, 0, 0
@@ -1511,7 +1509,7 @@ EggTab:CreateButton({
     end,
 })
 
-EggTab:CreateButton({
+MainTab:CreateButton({
     Name = "Probe one egg now",
     Callback = function()
         local humanoid, root = getHumanoid()
@@ -1570,6 +1568,8 @@ shared.ChickenFarmMain = {
     smart = smart,
     egg = egg,
 }
+
+print("[chicken-farm-main] loaded - Farm tab, eggs section ready")
 
 -- Paint the pipeline panel once the plot board exists.
 task.defer(function()
