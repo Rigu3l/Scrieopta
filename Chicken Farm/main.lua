@@ -73,6 +73,15 @@ if not ok or not Rayfield then
     return
 end
 
+-- Rayfield schedules its own LoadConfiguration() 4s after injection. That would
+-- restore settings whether or not the Session tab's Auto-load toggle is on, and
+-- would also switch on its internal per-change auto-save. It is replaced with a
+-- no-op so this script owns the save/load lifecycle. Rayfield.Flags still fills
+-- in, because registration only depends on ConfigurationSaving.Enabled.
+if type(Rayfield.LoadConfiguration) == "function" then
+    Rayfield.LoadConfiguration = function() end
+end
+
 local COMMAND_INTERVAL = 1
 local WAYPOINT_TIMEOUT = 12
 local WALK_REACH_DISTANCE = 4
@@ -2425,13 +2434,15 @@ local Window = Rayfield:CreateWindow({
     Theme = "Default",
     DisableRayfieldPrompts = true,
     DisableBuildWarnings = true,
-    -- Off on purpose: the Session tab writes its own config file. Rayfield's
-    -- built-in saver is a file-local function, so leaving this on would keep a
-    -- second, unreadable .rfld copy that can drift away from the real settings.
+    -- Must stay true: Rayfield only registers an element in Rayfield.Flags when
+    -- ConfigurationSaving.Enabled is set, and the Session tab saves by reading
+    -- that table. The file name below is a decoy we never read - the library also
+    -- auto-loads its own file 4s after injection, which would override the
+    -- Session tab's Auto-load toggle, so it is pointed at a throwaway path.
     ConfigurationSaving = {
-        Enabled = false,
+        Enabled = true,
         FolderName = "Scrieopta",
-        FileName = "ChickenFarmMain",
+        FileName = "ChickenFarmLibraryCache",
     },
     KeySystem = false,
 })
@@ -3214,15 +3225,21 @@ RewardsTab:CreateButton({
 -- Session: saved settings ----------------------------------------------------
 -- Rayfield only exposes LoadConfiguration; its SaveConfiguration is a file-local
 -- function inside the library, so Rayfield:SaveConfiguration() threw "attempt to
--- call missing method 'SaveConfiguration'". Its config path is a private .rfld
--- file too, so the flags are serialised here instead - same shape the library's
--- own loader expects, written to one path this script owns.
+-- call missing method 'SaveConfiguration'". The flags are serialised here instead,
+-- in the same shape the library's own loader expects, to a path this script owns.
 
 local CONFIG_FOLDER = "Scrieopta"
 local CONFIG_FILE = "ChickenFarmMain"
 local CONFIG_PATH = CONFIG_FOLDER .. "/" .. CONFIG_FILE .. ".json"
+-- The library's own file, from before this script serialised flags itself. Still
+-- read so those settings are not lost, and migrated on first load.
 local LEGACY_PATH = CONFIG_FOLDER .. "/" .. CONFIG_FILE .. ".rfld"
+-- Throwaway target for the library's ConfigurationSaving (see CreateWindow).
+local DECOY_PATH = CONFIG_FOLDER .. "/ChickenFarmLibraryCache.rfld"
 local AUTOLOAD_PATH = CONFIG_FOLDER .. "/" .. CONFIG_FILE .. ".autoload"
+
+-- "{}" is what a save writes when no flag was registered - treat it as no save.
+local MIN_CONFIG_BYTES = 3
 
 local configStatus = nil
 
@@ -3246,18 +3263,32 @@ local function fileExists(path)
     return done and exists == true
 end
 
--- The library-owned file from before this fix, still honoured so old settings
--- are not thrown away.
-local function legacyConfigSize()
-    if not fileExists(LEGACY_PATH) then
-        return nil
+local function isUsableConfig(path)
+    if not fileExists(path) then
+        return false
     end
 
-    return fileSize(LEGACY_PATH)
+    local size = fileSize(path)
+
+    return size ~= nil and size > MIN_CONFIG_BYTES
+end
+
+-- Own file first, library file as fallback. Empty files are skipped so a bad
+-- save can never mask a good one.
+local function pickConfigPath()
+    for _, path in ipairs({ CONFIG_PATH, LEGACY_PATH }) do
+        if isUsableConfig(path) then
+            return path
+        end
+    end
+
+    return nil
 end
 
 local function configFileSize()
-    return fileSize(CONFIG_PATH) or legacyConfigSize()
+    local path = pickConfigPath()
+
+    return path and fileSize(path) or nil
 end
 
 local function configAutoloadEnabled()
@@ -3375,11 +3406,46 @@ local function applyFlags(data)
     return applied, skipped
 end
 
+-- Number of elements the library actually registered. If this is 0 the panel was
+-- built without ConfigurationSaving.Enabled and there is nothing to save.
+local function liveFlagCount()
+    local flags = Rayfield and Rayfield.Flags
+    local count = 0
+
+    if type(flags) == "table" then
+        for _ in pairs(flags) do
+            count += 1
+        end
+    end
+
+    return count
+end
+
+-- Exposed as shared.ChickenFarmMain.configInfo() - one call tells you which file
+-- the panel is reading, how big it is, and how many flags the library registered.
+local function configInfo()
+    return {
+        using = pickConfigPath(),
+        path = CONFIG_PATH,
+        pathBytes = fileSize(CONFIG_PATH),
+        legacyPath = LEGACY_PATH,
+        legacyBytes = fileSize(LEGACY_PATH),
+        decoyBytes = fileSize(DECOY_PATH),
+        flags = liveFlagCount(),
+        autoload = configAutoloadEnabled(),
+    }
+end
+
 local function writeConfig()
     local data, count = packFlags()
 
     if not data then
         return false, count
+    end
+
+    -- Never trade a good file for an empty one.
+    if count == 0 then
+        return false, "library registered 0 flags - check ConfigurationSaving.Enabled"
     end
 
     if not isfolder(CONFIG_FOLDER) then
@@ -3396,13 +3462,14 @@ local function updateConfigStatus(note)
         return
     end
 
+    local path = pickConfigPath() or CONFIG_PATH
     local size = configFileSize()
 
     configStatus:Set({
         Title = "Saved settings",
         Content = string.format(
             "file: %s\nsaved: %s\n%s",
-            CONFIG_PATH,
+            path,
             size and string.format("%d bytes", size) or "none yet",
             note or "save once to lock your settings in"
         ),
@@ -3461,9 +3528,9 @@ local function saveConfig(quiet)
 end
 
 local function loadConfig(quiet)
-    local path = fileSize(CONFIG_PATH) and CONFIG_PATH or LEGACY_PATH
+    local path = pickConfigPath()
 
-    if not fileExists(path) then
+    if not path then
         updateConfigStatus("nothing saved yet")
 
         if not quiet then
@@ -3482,8 +3549,8 @@ local function loadConfig(quiet)
         return HttpService:JSONDecode(readfile(path))
     end)
 
-    if not decoded or type(data) ~= "table" then
-        local err = decoded and "file is not a settings table" or data
+    if not decoded or type(data) ~= "table" or next(data) == nil then
+        local err = decoded and "file is empty or not a settings table" or data
         updateConfigStatus("load failed - " .. tostring(err))
         warn("[chicken-farm-main] load settings failed: " .. tostring(err))
 
@@ -3499,10 +3566,19 @@ local function loadConfig(quiet)
         return false
     end
 
+    local savedCount = 0
+    for _ in pairs(data) do
+        savedCount += 1
+    end
+
     local applied, skipped, reason = applyFlags(data)
 
     if applied == 0 then
-        local err = reason or "no matching controls"
+        local err = reason or string.format(
+            "0 of %d saved settings matched (panel registered %d flags)",
+            savedCount,
+            liveFlagCount()
+        )
         updateConfigStatus("load failed - " .. tostring(err))
         warn("[chicken-farm-main] load settings failed: " .. tostring(err))
 
@@ -3544,11 +3620,10 @@ end
 
 local function deleteConfig()
     local done, err = pcall(function()
-        if fileExists(CONFIG_PATH) then
-            delfile(CONFIG_PATH)
-        end
-        if fileExists(LEGACY_PATH) then
-            delfile(LEGACY_PATH)
+        for _, path in ipairs({ CONFIG_PATH, LEGACY_PATH, DECOY_PATH }) do
+            if fileExists(path) then
+                delfile(path)
+            end
         end
     end)
 
@@ -3660,6 +3735,7 @@ shared.ChickenFarmMain = {
     tier = tier,
     saveConfig = saveConfig,
     loadConfig = loadConfig,
+    configInfo = configInfo,
 }
 
 print("[chicken-farm-main] loaded - tabs: Farm | Eggs | Rewards | Session, tier + group reward + saved settings ready")
