@@ -30,8 +30,24 @@
 --   workspace.Plots[LocalPlayer.Name].Processing.Main.UI.Eggs.Text    queue
 --   ...Buttons.UpgradeProcess.Button(.UI.Title/.UI.Cost/.Color)       +1 level
 --   ...Buttons.UpgradeProcess10x.Button                               x10
--- Keeps speed at or above N% of the queued eggs, buys the cheapest purchase
--- that closes the gap, and stops at the purchase cap.
+-- Keeps speed at or above N% of the queued eggs and buys the cheapest purchase
+-- that closes the gap. There is no purchase cap; it keeps buying until the queue
+-- is covered or the button goes red.
+--
+-- Free money is the group reward pad, paid on the game's own 600s cooldown:
+--   workspace.Plots[LocalPlayer.Name].Buttons.CollectGroupReward.Button.Color
+--   workspace.Plots[LocalPlayer.Name].GroupReward.Main.UI.Timer.Text  countdown
+--   InvokeServer("Claim Group Reward") -> ok, amount
+--
+-- Buy tier is the purple pad under workspace.Plots[LocalPlayer.Name].Buttons:
+--   InvokeServer("Upgrade Buy Tier Level") -> ok, message
+-- The game paints its Button purple only when the price is covered and the
+-- chicken requirement is met, grey otherwise, and Next reads "[MAX]" at the
+-- rebirth cap.
+--
+-- The Session tab saves every Flag to Scrieopta/ChickenFarmMain.json through the
+-- library's own config system, and can replay it on launch so a re-inject keeps
+-- the same settings.
 --
 -- Usage:
 --   loadstring(game:HttpGet("https://raw.githubusercontent.com/sidneyy1/Scrieopta/main/Chicken%20Farm/main.lua"))()
@@ -93,7 +109,6 @@ local smart = {
     running = false,
     dryRun = true,
     ratio = 10,
-    cap = 50,
     purchases = 0,
     queue = nil,
     speed = nil,
@@ -1744,17 +1759,24 @@ end
 
 -- The game paints the button green exactly when cash covers the price, so the
 -- colour is an affordability check that cannot drift from the server.
-local function isAffordable(button)
-    if not button or typeof(button.color) ~= "Color3" then
+local function matchesColor(color, target)
+    if typeof(color) ~= "Color3" or typeof(target) ~= "Color3" then
         return false
     end
 
-    local color = button.color
-    local diff = math.abs(color.R - AFFORDABLE_COLOR.R)
-        + math.abs(color.G - AFFORDABLE_COLOR.G)
-        + math.abs(color.B - AFFORDABLE_COLOR.B)
+    local diff = math.abs(color.R - target.R)
+        + math.abs(color.G - target.G)
+        + math.abs(color.B - target.B)
 
     return diff <= COLOR_TOLERANCE * 3
+end
+
+local function isAffordableColor(color)
+    return matchesColor(color, AFFORDABLE_COLOR)
+end
+
+local function isAffordable(button)
+    return button ~= nil and isAffordableColor(button.color)
 end
 
 local function readSmart()
@@ -1829,7 +1851,7 @@ local function updateSmartStatus(decision)
     smartStatus:Set({
         Title = "Sell pipeline",
         Content = string.format(
-            "queued eggs: %s\nspeed: %s /s\ntarget: %s /s\nratio: %d%%\n+1 level gives: %s /s\nsource: %s\npurchases: %d/%d\nmode: %s\n%s",
+            "queued eggs: %s\nspeed: %s /s\ntarget: %s /s\nratio: %d%%\n+1 level gives: %s /s\nsource: %s\npurchases: %d (no cap)\nmode: %s\n%s",
             formatNumber(smart.queue),
             formatNumber(smart.speed),
             formatNumber(targetFor(smart.queue, smart.ratio)),
@@ -1837,7 +1859,6 @@ local function updateSmartStatus(decision)
             formatNumber(smart.gain),
             smart.sourceNote,
             smart.purchases,
-            smart.cap,
             smart.dryRun and "dry run" or "live",
             decision or "idle"
         ),
@@ -1858,7 +1879,7 @@ end
 -- One decision per tick:
 --   1. read queue, speed and both upgrade buttons from the plot board
 --   2. target = ceil(queue * ratio / 100)
---   3. hold when speed covers the target or the purchase cap is reached
+--   3. hold when speed already covers the target
 --   4. x10 when the gap exceeds one level's gain and the x10 button is green
 --   5. otherwise a single level, gated on the button's own green/red state
 local function smartTick()
@@ -1884,16 +1905,6 @@ local function smartTick()
             formatNumber(speed),
             smart.ratio,
             formatNumber(queue)
-        ))
-        return
-    end
-
-    if smart.purchases >= smart.cap then
-        updateSmartStatus(string.format(
-            "cap reached (%d) - speed %s below %s",
-            smart.cap,
-            formatNumber(speed),
-            formatNumber(target)
         ))
         return
     end
@@ -1971,6 +1982,441 @@ local function stopSmart()
     end
 end
 
+-- Free money: group reward ------------------------------------------------
+-- The pad pays on the game's own 600s cooldown (Tables/IncomeRewards:
+-- Group.Cooldown = 600) and the game paints its Button green exactly while the
+-- claim is open, so the colour is the gate and the remote is the claim.
+--   InvokeServer("Claim Group Reward") -> ok, amount
+-- The timer label also spells out the state: "Claim now!", a countdown, or
+-- "Finish the tutorial!" while the pad is still locked.
+
+local GROUP_COOLDOWN = 600
+local GROUP_RETRY_FLOOR = 5
+local GROUP_REJECT_BACKOFF = 60
+
+local groupReward = {
+    running = false,
+    interval = 5,
+    claims = 0,
+    tries = 0,
+    total = 0,
+    rejects = 0,
+    gateText = nil,
+    nextAt = nil,
+    note = "idle",
+    lastResult = "none yet",
+    lastTryAt = -GROUP_RETRY_FLOOR,
+}
+
+local groupThread = nil
+local groupStatus = nil
+local groupLog = nil
+
+local function getGroupPad()
+    local plot = getSmartPlot()
+    local buttons = plot and plot:FindFirstChild("Buttons")
+
+    if not buttons then
+        return nil
+    end
+
+    return buttons:FindFirstChild("CollectGroupReward")
+end
+
+-- Missing or unreadable pieces read as closed, so a renamed pad can never turn
+-- into a claim loop against the server.
+local function readGroupGate()
+    local pad = getGroupPad()
+
+    if not pad then
+        return false, "group reward pad not found"
+    end
+
+    local button = pad:FindFirstChild("Button")
+
+    if not button then
+        return false, "group reward button not found"
+    end
+
+    local plot = getSmartPlot()
+    local timer = plot and getUI(plot, "GroupReward", "Main", "UI", "Timer")
+    local text = timer and tostring(timer.Text or "") or ""
+
+    if text:find("tutorial", 1, true) then
+        return false, "finish the tutorial first"
+    end
+
+    if isAffordableColor(button.Color) then
+        return true, text ~= "" and text or "ready"
+    end
+
+    return false, text ~= "" and text or "on cooldown"
+end
+
+local function groupCountdown()
+    if not groupReward.nextAt then
+        return "next: waiting for the gate"
+    end
+
+    local left = groupReward.nextAt - os.clock()
+
+    if left <= 0 then
+        return "next: due now"
+    end
+
+    return "next: in " .. formatClock(left)
+end
+
+local function updateGroupStatus(note)
+    if note then
+        groupReward.note = note
+    end
+
+    if not groupStatus then
+        return
+    end
+
+    groupStatus:Set({
+        Title = "Free money (group reward)",
+        Content = string.format(
+            "state: %s\nclaims: %d  tries: %d\ntotal: $%s\ngate: %s\n%s\n%s",
+            groupReward.running and "running" or "stopped",
+            groupReward.claims,
+            groupReward.tries,
+            formatNumber(groupReward.total),
+            groupReward.gateText or "not read yet",
+            groupCountdown(),
+            groupReward.note or "idle"
+        ),
+    })
+end
+
+local function logGroup(message)
+    groupReward.lastResult = message
+
+    if groupLog then
+        groupLog:Set({
+            Title = "Last free money claim",
+            Content = message,
+        })
+    end
+end
+
+local function invokeGroupClaim()
+    local remote = resolveRemote()
+
+    if not remote then
+        return false, "remote missing", 0
+    end
+
+    local called, ok, amount = pcall(function()
+        return remote:InvokeServer("Claim Group Reward")
+    end)
+
+    if not called then
+        return false, "invoke failed: " .. tostring(ok), 0
+    end
+
+    local value = tonumber(amount) or 0
+
+    if ok then
+        return true, string.format("claimed $%s", formatNumber(value)), value
+    end
+
+    return false, tostring(amount or "rejected"), 0
+end
+
+-- One claim per tick, gated on the pad's own colour. The first reject is retried
+-- quickly; a second one means the group or tutorial condition is off, so it backs
+-- off instead of hammering the remote.
+local function groupTick(force)
+    local open, text = readGroupGate()
+    groupReward.gateText = text
+
+    if not open then
+        updateGroupStatus(text)
+        return
+    end
+
+    if not force and os.clock() - groupReward.lastTryAt < GROUP_RETRY_FLOOR then
+        updateGroupStatus("ready - waiting out the retry floor")
+        return
+    end
+
+    groupReward.lastTryAt = os.clock()
+    groupReward.tries = groupReward.tries + 1
+
+    local ok, message, amount = invokeGroupClaim()
+
+    if ok then
+        groupReward.claims = groupReward.claims + 1
+        groupReward.total = groupReward.total + amount
+        groupReward.rejects = 0
+        groupReward.nextAt = os.clock() + GROUP_COOLDOWN
+        logGroup(string.format("#%d %s", groupReward.claims, message))
+        updateGroupStatus("claimed - " .. message)
+        return
+    end
+
+    groupReward.rejects = groupReward.rejects + 1
+    groupReward.nextAt = os.clock() + (groupReward.rejects >= 2 and GROUP_REJECT_BACKOFF or GROUP_RETRY_FLOOR)
+    logGroup(string.format("#%d rejected - %s", groupReward.tries, message))
+    updateGroupStatus("rejected - " .. message)
+end
+
+local function startGroupReward()
+    if groupThread then
+        return
+    end
+
+    groupReward.running = true
+
+    groupThread = task.spawn(function()
+        while groupReward.running do
+            local done, err = pcall(groupTick)
+
+            if not done then
+                warnOnce("group-tick", "group reward tick failed: " .. tostring(err))
+            end
+
+            task.wait(groupReward.interval)
+        end
+
+        groupThread = nil
+    end)
+end
+
+local function stopGroupReward()
+    groupReward.running = false
+
+    if groupThread then
+        pcall(task.cancel, groupThread)
+        groupThread = nil
+    end
+
+    updateGroupStatus("stopped")
+end
+
+-- Buy tier ------------------------------------------------------------------
+-- The pad carries the whole state in its own colours and labels:
+--   Button.Color        purple (176,61,184) = price covered + chickens met
+--                       grey   (105,112,113) = waiting
+--   Button.UI.Cur       current tier name
+--   Button.UI.Next      next tier name, or "[MAX]" at the rebirth cap
+--   Button.UI.Cost      "$price", or "[REQ: Rebirth N]" once the cap is hit
+--   InvokeServer("Upgrade Buy Tier Level") -> ok, message
+
+local TIER_READY_COLOR = Color3.fromRGB(176, 61, 184)
+local TIER_RETRY_FLOOR = 1
+local TIER_REJECT_BACKOFF = 10
+
+local tier = {
+    running = false,
+    interval = 1,
+    level = nil,
+    nextLevel = nil,
+    buys = 0,
+    tries = 0,
+    rejects = 0,
+    gateText = nil,
+    maxed = false,
+    note = "idle",
+    lastResult = "none yet",
+    lastTryAt = -TIER_RETRY_FLOOR,
+}
+
+local tierThread = nil
+local tierStatus = nil
+local tierLog = nil
+
+local function getTierPad()
+    local plot = getSmartPlot()
+    local buttons = plot and plot:FindFirstChild("Buttons")
+
+    if not buttons then
+        return nil
+    end
+
+    return buttons:FindFirstChild("UpgradeBuyTier")
+end
+
+-- Anything unreadable reads as closed, so a renamed pad never turns into a
+-- purchase loop against the server.
+local function readTierGate()
+    local pad = getTierPad()
+
+    if not pad then
+        return false, "buy tier pad not found"
+    end
+
+    local button = pad:FindFirstChild("Button")
+    local ui = button and button:FindFirstChild("UI")
+
+    if not ui then
+        return false, "buy tier button not found"
+    end
+
+    local curLabel = ui:FindFirstChild("Cur")
+    local nextLabel = ui:FindFirstChild("Next")
+    local costLabel = ui:FindFirstChild("Cost")
+
+    local curText = curLabel and tostring(curLabel.Text or "") or ""
+    local nextText = nextLabel and tostring(nextLabel.Text or "") or ""
+
+    if curText ~= "" then
+        tier.level = curText
+    end
+
+    if nextText:find("[MAX]", 1, true) then
+        tier.nextLevel = nil
+        return false, "max tier reached"
+    end
+
+    if nextText ~= "" then
+        tier.nextLevel = nextText
+    end
+
+    if matchesColor(button.Color, TIER_READY_COLOR) then
+        return true, string.format("%s -> %s", curText ~= "" and curText or "?", nextText ~= "" and nextText or "?")
+    end
+
+    local costText = costLabel and tostring(costLabel.Text or "") or ""
+    costText = costText:gsub("<[^>]->", "")
+
+    if costText ~= "" then
+        return false, costText
+    end
+
+    return false, "not ready"
+end
+
+local function updateTierStatus(note)
+    if note then
+        tier.note = note
+    end
+
+    if not tierStatus then
+        return
+    end
+
+    tierStatus:Set({
+        Title = "Buy tier",
+        Content = string.format(
+            "state: %s\ncur: %s\nnext: %s\nbuys: %d  tries: %d\ngate: %s\n%s",
+            tier.running and "running" or "stopped",
+            tier.level or "unknown",
+            tier.maxed and "maxed for this rebirth" or (tier.nextLevel or "unknown"),
+            tier.buys,
+            tier.tries,
+            tier.gateText or "not read yet",
+            tier.note or "idle"
+        ),
+    })
+end
+
+local function logTier(message)
+    tier.lastResult = message
+
+    if tierLog then
+        tierLog:Set({
+            Title = "Last tier upgrade",
+            Content = message,
+        })
+    end
+end
+
+local function invokeTier()
+    local remote = resolveRemote()
+
+    if not remote then
+        return false, "remote missing"
+    end
+
+    local called, ok, message = pcall(function()
+        return remote:InvokeServer("Upgrade Buy Tier Level")
+    end)
+
+    if not called then
+        return false, "invoke failed: " .. tostring(ok)
+    end
+
+    if ok then
+        return true, tostring(message or "upgraded")
+    end
+
+    return false, tostring(message or "rejected")
+end
+
+-- One buy per tick while the pad stays purple. A reject means the game disagrees
+-- with the pad (cash spent between frames, cap reached), so it backs off instead
+-- of retrying every second.
+local function tierTick(force)
+    local open, text = readTierGate()
+    tier.gateText = text
+    tier.maxed = text == "max tier reached"
+
+    if not open then
+        updateTierStatus(text)
+        return
+    end
+
+    if not force and os.clock() - tier.lastTryAt < TIER_RETRY_FLOOR then
+        updateTierStatus("ready - waiting out the retry floor")
+        return
+    end
+
+    tier.lastTryAt = os.clock()
+    tier.tries = tier.tries + 1
+
+    local ok, message = invokeTier()
+
+    if ok then
+        tier.buys = tier.buys + 1
+        tier.rejects = 0
+        logTier(string.format("#%d %s", tier.buys, message))
+        updateTierStatus("bought - " .. message)
+        return
+    end
+
+    tier.rejects = tier.rejects + 1
+    tier.lastTryAt = os.clock() + (tier.rejects >= 2 and TIER_REJECT_BACKOFF or 0)
+    logTier(string.format("#%d rejected - %s", tier.tries, message))
+    updateTierStatus("rejected - " .. message)
+end
+
+local function startTier()
+    if tierThread then
+        return
+    end
+
+    tier.running = true
+
+    tierThread = task.spawn(function()
+        while tier.running do
+            local done, err = pcall(tierTick)
+
+            if not done then
+                warnOnce("tier-tick", "tier tick failed: " .. tostring(err))
+            end
+
+            task.wait(tier.interval)
+        end
+
+        tierThread = nil
+    end)
+end
+
+local function stopTier()
+    tier.running = false
+
+    if tierThread then
+        pcall(task.cancel, tierThread)
+        tierThread = nil
+    end
+
+    updateTierStatus("stopped")
+end
+
 local Window = Rayfield:CreateWindow({
     Name = "Chicken Farm",
     LoadingTitle = "Chicken Farm",
@@ -1987,7 +2433,6 @@ local Window = Rayfield:CreateWindow({
 })
 
 local FarmTab = Window:CreateTab("Farm", 4483362458)
-local MoveTab = Window:CreateTab("Movement")
 local EggTab = Window:CreateTab("Eggs")
 local RewardsTab = Window:CreateTab("Rewards")
 local SessionTab = Window:CreateTab("Session")
@@ -2131,19 +2576,6 @@ FarmTab:CreateSlider({
     end,
 })
 
-FarmTab:CreateSlider({
-    Name = "Purchase cap",
-    Range = { 1, 200 },
-    Increment = 1,
-    Suffix = "purchases",
-    CurrentValue = smart.cap,
-    Flag = "smartCap",
-    Callback = function(value)
-        smart.cap = math.floor(value)
-        updateSmartStatus()
-    end,
-})
-
 FarmTab:CreateToggle({
     Name = "Dry run (no purchases)",
     CurrentValue = true,
@@ -2172,94 +2604,61 @@ FarmTab:CreateButton({
     end,
 })
 
-MoveTab:CreateSection("Walk")
+FarmTab:CreateSection("Buy tier")
 
-walkStatus = MoveTab:CreateParagraph({
-    Title = "Walk status",
+tierStatus = FarmTab:CreateParagraph({
+    Title = "Buy tier",
     Content = "idle",
 })
 
-MoveTab:CreateSlider({
-    Name = "Pause between points",
-    Range = { 0, 2 },
-    Increment = 0.1,
-    Suffix = "s",
-    CurrentValue = state.walkPause,
-    Flag = "walkPause",
-    Callback = function(value)
-        state.walkPause = value
-    end,
+tierLog = FarmTab:CreateParagraph({
+    Title = "Last tier upgrade",
+    Content = "none yet",
 })
 
-MoveTab:CreateToggle({
-    Name = "Auto Walk to Collect",
+FarmTab:CreateToggle({
+    Name = "Auto Upgrade Tier",
     CurrentValue = false,
-    Flag = "walking",
+    Flag = "tierUpgrade",
     Callback = function(enabled)
-        state.walking = enabled
-
         if enabled then
-            startWalking()
+            startTier()
         else
-            stopWalking()
+            stopTier()
         end
 
         Rayfield:Notify({
-            Title = "Auto Walk",
-            Content = enabled and "walking pos1 → pos4 → pos1" or "stopped",
+            Title = "Auto Upgrade Tier",
+            Content = enabled and "buying the tier pad while it is purple" or "stopped",
             Duration = 2,
             Image = 4483362458,
         })
     end,
 })
 
-MoveTab:CreateSection("Hitbox")
-
-MoveTab:CreateSlider({
-    Name = "Hitbox size",
-    Range = { 5, 100 },
-    Increment = 5,
-    Suffix = "studs",
-    CurrentValue = hitboxState.size,
-    Flag = "hitboxSize",
+FarmTab:CreateSlider({
+    Name = "Tier check interval",
+    Range = { 0.5, 5 },
+    Increment = 0.5,
+    Suffix = "s",
+    CurrentValue = tier.interval,
+    Flag = "tierInterval",
     Callback = function(value)
-        hitboxState.size = math.floor(value)
-        if hitboxState.enabled then
-            buildHitbox()
-        end
+        tier.interval = value
+        updateTierStatus()
     end,
 })
 
-MoveTab:CreateToggle({
-    Name = "Expand Hitbox (test)",
-    CurrentValue = false,
-    Flag = "hitboxEnabled",
-    Callback = function(enabled)
-        hitboxState.enabled = enabled
+FarmTab:CreateButton({
+    Name = "Upgrade tier now",
+    Callback = function()
+        local done, err = pcall(tierTick, true)
 
-        if enabled then
-            buildHitbox()
-        else
-            removeHitbox()
+        if not done then
+            warn("[chicken-farm-main] tier upgrade failed: " .. tostring(err))
         end
-
-        Rayfield:Notify({
-            Title = "Hitbox",
-            Content = enabled
-                and (hitboxState.size .. "-stud touch cube welded to root")
-                or "removed",
-            Duration = 3,
-            Image = 4483362458,
-        })
     end,
 })
-
-LocalPlayer.CharacterAdded:Connect(function()
-    if hitboxState.enabled then
-        task.wait(1)
-        buildHitbox()
-    end
-end)
 
 EggTab:CreateSection("Eggs")
 
@@ -2499,6 +2898,94 @@ EggTab:CreateButton({
         end
     end,
 })
+EggTab:CreateSection("Movement")
+
+walkStatus = EggTab:CreateParagraph({
+    Title = "Walk status",
+    Content = "idle",
+})
+
+EggTab:CreateSlider({
+    Name = "Pause between points",
+    Range = { 0, 2 },
+    Increment = 0.1,
+    Suffix = "s",
+    CurrentValue = state.walkPause,
+    Flag = "walkPause",
+    Callback = function(value)
+        state.walkPause = value
+    end,
+})
+
+EggTab:CreateToggle({
+    Name = "Auto Walk to Collect",
+    CurrentValue = false,
+    Flag = "walking",
+    Callback = function(enabled)
+        state.walking = enabled
+
+        if enabled then
+            startWalking()
+        else
+            stopWalking()
+        end
+
+        Rayfield:Notify({
+            Title = "Auto Walk",
+            Content = enabled and "walking pos1 → pos4 → pos1" or "stopped",
+            Duration = 2,
+            Image = 4483362458,
+        })
+    end,
+})
+
+EggTab:CreateSection("Hitbox")
+
+EggTab:CreateSlider({
+    Name = "Hitbox size",
+    Range = { 5, 100 },
+    Increment = 5,
+    Suffix = "studs",
+    CurrentValue = hitboxState.size,
+    Flag = "hitboxSize",
+    Callback = function(value)
+        hitboxState.size = math.floor(value)
+        if hitboxState.enabled then
+            buildHitbox()
+        end
+    end,
+})
+
+EggTab:CreateToggle({
+    Name = "Expand Hitbox (test)",
+    CurrentValue = false,
+    Flag = "hitboxEnabled",
+    Callback = function(enabled)
+        hitboxState.enabled = enabled
+
+        if enabled then
+            buildHitbox()
+        else
+            removeHitbox()
+        end
+
+        Rayfield:Notify({
+            Title = "Hitbox",
+            Content = enabled
+                and (hitboxState.size .. "-stud touch cube welded to root")
+                or "removed",
+            Duration = 3,
+            Image = 4483362458,
+        })
+    end,
+})
+
+LocalPlayer.CharacterAdded:Connect(function()
+    if hitboxState.enabled then
+        task.wait(1)
+        buildHitbox()
+    end
+end)
 RewardsTab:CreateSection("Playtime rewards")
 
 playtimeStatus = RewardsTab:CreateParagraph({
@@ -2664,6 +3151,228 @@ RewardsTab:CreateButton({
     end,
 })
 
+RewardsTab:CreateSection("Free money")
+
+groupStatus = RewardsTab:CreateParagraph({
+    Title = "Free money (group reward)",
+    Content = "idle",
+})
+
+groupLog = RewardsTab:CreateParagraph({
+    Title = "Last free money claim",
+    Content = "none yet",
+})
+
+RewardsTab:CreateToggle({
+    Name = "Auto Claim Free Money (group reward)",
+    CurrentValue = false,
+    Flag = "groupRewardClaim",
+    Callback = function(enabled)
+        if enabled then
+            startGroupReward()
+        else
+            stopGroupReward()
+        end
+
+        Rayfield:Notify({
+            Title = "Free money",
+            Content = enabled and "claiming every 10 minutes when the pad is green" or "stopped",
+            Duration = 2,
+            Image = 4483362458,
+        })
+    end,
+})
+
+RewardsTab:CreateSlider({
+    Name = "Free money check interval",
+    Range = { 2, 60 },
+    Increment = 1,
+    Suffix = "s",
+    CurrentValue = groupReward.interval,
+    Flag = "groupRewardInterval",
+    Callback = function(value)
+        groupReward.interval = math.floor(value)
+        updateGroupStatus()
+    end,
+})
+
+RewardsTab:CreateButton({
+    Name = "Claim free money now",
+    Callback = function()
+        local done, err = pcall(groupTick, true)
+
+        if not done then
+            warn("[chicken-farm-main] group reward claim failed: " .. tostring(err))
+        end
+    end,
+})
+
+-- Session: saved settings ----------------------------------------------------
+-- The library's own config system already writes every Flag to the folder named
+-- in ConfigurationSaving above, so one save covers every tab. Loading replays the
+-- values through each element's callback, which is what turns the loops back on.
+
+local CONFIG_FOLDER = "Scrieopta"
+local CONFIG_FILE = "ChickenFarmMain"
+local CONFIG_PATH = CONFIG_FOLDER .. "/" .. CONFIG_FILE .. ".json"
+local AUTOLOAD_PATH = CONFIG_FOLDER .. "/" .. CONFIG_FILE .. ".autoload"
+
+local configStatus = nil
+
+local function configFileSize()
+    local read, size = pcall(function()
+        return #readfile(CONFIG_PATH)
+    end)
+
+    if read and type(size) == "number" then
+        return size
+    end
+
+    return nil
+end
+
+local function configAutoloadEnabled()
+    local read, value = pcall(function()
+        return readfile(AUTOLOAD_PATH)
+    end)
+
+    return read and value == "1" or false
+end
+
+local function setConfigAutoload(enabled)
+    local done, err = pcall(function()
+        if enabled then
+            if not isfolder(CONFIG_FOLDER) then
+                makefolder(CONFIG_FOLDER)
+            end
+            writefile(AUTOLOAD_PATH, "1")
+        else
+            delfile(AUTOLOAD_PATH)
+        end
+    end)
+
+    if not done then
+        warn("[chicken-farm-main] auto-load toggle failed: " .. tostring(err))
+    end
+end
+
+local function updateConfigStatus(note)
+    if not configStatus then
+        return
+    end
+
+    local size = configFileSize()
+
+    configStatus:Set({
+        Title = "Saved settings",
+        Content = string.format(
+            "file: %s\nsaved: %s\n%s",
+            CONFIG_PATH,
+            size and string.format("%d bytes", size) or "none yet",
+            note or "save once to lock your settings in"
+        ),
+    })
+end
+
+local function saveConfig()
+    local done, err = pcall(function()
+        return Rayfield:SaveConfiguration()
+    end)
+
+    if done then
+        updateConfigStatus("written just now")
+    else
+        updateConfigStatus("save failed - " .. tostring(err))
+        warn("[chicken-farm-main] save settings failed: " .. tostring(err))
+    end
+
+    Rayfield:Notify({
+        Title = "Save settings",
+        Content = done and "written to " .. CONFIG_PATH or "failed - see console",
+        Duration = 3,
+        Image = 4483362458,
+    })
+end
+
+local function loadConfig()
+    if not configFileSize() then
+        updateConfigStatus("nothing saved yet")
+        Rayfield:Notify({
+            Title = "Load settings",
+            Content = "no saved settings - use Save first",
+            Duration = 3,
+            Image = 4483362458,
+        })
+        return
+    end
+
+    local done, err = pcall(function()
+        return Rayfield:LoadConfiguration()
+    end)
+
+    if done then
+        updateConfigStatus("restored just now")
+    else
+        updateConfigStatus("load failed - " .. tostring(err))
+        warn("[chicken-farm-main] load settings failed: " .. tostring(err))
+    end
+
+    Rayfield:Notify({
+        Title = "Load settings",
+        Content = done and "settings restored" or "failed - see console",
+        Duration = 3,
+        Image = 4483362458,
+    })
+end
+
+local function deleteConfig()
+    local done, err = pcall(function()
+        delfile(CONFIG_PATH)
+    end)
+
+    if done then
+        updateConfigStatus("deleted")
+    else
+        updateConfigStatus("delete failed - " .. tostring(err))
+    end
+
+    Rayfield:Notify({
+        Title = "Delete settings",
+        Content = done and "saved settings removed" or "failed - see console",
+        Duration = 3,
+        Image = 4483362458,
+    })
+end
+
+SessionTab:CreateSection("Settings")
+
+configStatus = SessionTab:CreateParagraph({
+    Title = "Saved settings",
+    Content = "reading...",
+})
+
+SessionTab:CreateButton({
+    Name = "Save current settings",
+    Callback = saveConfig,
+})
+
+SessionTab:CreateButton({
+    Name = "Load saved settings",
+    Callback = loadConfig,
+})
+
+SessionTab:CreateToggle({
+    Name = "Auto-load settings on launch",
+    CurrentValue = configAutoloadEnabled(),
+    Flag = "configAutoload",
+    Callback = setConfigAutoload,
+})
+
+SessionTab:CreateButton({
+    Name = "Delete saved settings",
+    Callback = deleteConfig,
+})
+
 SessionTab:CreateSection("Session")
 
 local function teardown()
@@ -2674,6 +3383,8 @@ local function teardown()
     stopIndex()
     stopRebirth()
     stopSmart()
+    stopGroupReward()
+    stopTier()
     removeHitbox()
 
     local keys = {}
@@ -2711,9 +3422,33 @@ shared.ChickenFarmMain = {
     playtime = playtime,
     indexRewards = indexRewards,
     rebirth = rebirth,
+    groupReward = groupReward,
+    tier = tier,
+    saveConfig = saveConfig,
+    loadConfig = loadConfig,
 }
 
-print("[chicken-farm-main] loaded - tabs: Farm | Movement | Eggs | Rewards | Session, obby + rewards ready")
+print("[chicken-farm-main] loaded - tabs: Farm | Eggs | Rewards | Session, tier + group reward + saved settings ready")
+
+updateConfigStatus()
+
+-- Auto-load runs after every element exists, so the replayed flags land on real
+-- controls and their callbacks start the loops they belong to.
+if configAutoloadEnabled() then
+    if configFileSize() then
+        local loaded = pcall(function()
+            return Rayfield:LoadConfiguration()
+        end)
+
+        if loaded then
+            updateConfigStatus("restored on launch")
+        else
+            updateConfigStatus("auto-load failed - see console")
+        end
+    else
+        updateConfigStatus("auto-load is on, nothing saved yet")
+    end
+end
 
 -- Paint the pipeline panel once the plot board exists.
 task.defer(function()
