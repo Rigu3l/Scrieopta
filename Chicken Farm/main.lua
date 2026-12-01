@@ -49,6 +49,14 @@
 -- serialiser (Rayfield only exposes LoadConfiguration, not SaveConfiguration) and
 -- can replay it on launch so a re-inject keeps the same settings.
 --
+-- Smart rebirth measures money gained per second from the cash label and holds
+-- spending when the next rebirth price is reachable inside a 1-15 minute window:
+--   income/s   PlayerGui.Main.Currencies.Cash.List.Amount  ("$1.23M")
+--   price      Modules.Shared.Chickens.GetRebirthReq, mirrored as REBIRTH_REQ
+-- While held, buying chickens, sell speed upgrades and buy tier all pause, so
+-- the price arrives instead of being spent down. Auto Rebirth still fires the
+-- moment the gate opens.
+--
 -- Usage:
 --   loadstring(game:HttpGet("https://raw.githubusercontent.com/sidneyy1/Scrieopta/main/Chicken%20Farm/main.lua"))()
 
@@ -132,6 +140,12 @@ local smart = {
 local loopThreads = {}
 local walkThread = nil
 local warned = {}
+
+-- Set by the income/smart-rebirth section further down. Returns held, reason.
+-- Everything that spends cash on a timer asks it first, so one switch can park
+-- the buy loops and the sell-speed buyer without stopping them.
+local spendGate = nil
+local SPEND_LOOPS = { buyChickens = true, tierUpgrade = true }
 local walkStatus = nil
 
 local smartThread = nil
@@ -200,7 +214,16 @@ local function startLoop(key, buildArgs)
 
     loopThreads[key] = task.spawn(function()
         while state[key] do
-            invokeCommand(buildArgs())
+            local held = false
+
+            if SPEND_LOOPS[key] and spendGate then
+                held = spendGate()
+            end
+
+            if not held then
+                invokeCommand(buildArgs())
+            end
+
             task.wait(state.interval)
         end
         loopThreads[key] = nil
@@ -1691,11 +1714,21 @@ local SMART_TICK = 1
 local AFFORDABLE_COLOR = Color3.fromRGB(101, 184, 65)
 local COLOR_TOLERANCE = 0.02
 
-local SUFFIXES = {
-    k = 1e3, m = 1e6, b = 1e9, t = 1e12,
-    qa = 1e15, qi = 1e18, sx = 1e21, sp = 1e24,
-    oc = 1e27, no = 1e30, dc = 1e33,
+-- Mirrors ReplicatedStorage.Paper.Shared.Number: K, M, B, T then two-letter
+-- groups, every step x1000. Reading the game's own labels depends on this being
+-- exact, so the list is kept in order instead of hand-written pairs.
+local NUMBER_NAMES = {
+    "K", "M", "B", "T", "Qd", "Qn", "Sx", "Sp", "Oc", "No", "De",
+    "UDe", "DDe", "TDe", "QdDe", "QnDe", "SxDe", "SpDe", "OcDe", "NoDe",
+    "Vt", "UVt", "DVt", "TVt", "QdVt", "QnVt", "SxVt", "SpVt", "OcVt", "NoVt",
+    "Tg", "UTg", "DTg", "TTg", "QdTg", "QnTg", "SxTg", "SpTg", "OcTg", "NoTg",
 }
+
+local SUFFIXES = {}
+
+for index, name in ipairs(NUMBER_NAMES) do
+    SUFFIXES[string.lower(name)] = 1000 ^ index
+end
 
 -- "1,234" -> 1234, "12.5K" -> 12500, "12.5K per second" -> 12500
 local function parseCompact(text)
@@ -1839,16 +1872,15 @@ local function formatNumber(value)
         return string.format("%d", math.floor(value))
     end
 
-    local names = { "K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No", "Dc" }
     local index = 0
     local scaled = value
 
-    while scaled >= 1000 and index < #names do
+    while scaled >= 1000 and index < #NUMBER_NAMES do
         scaled = scaled / 1000
         index = index + 1
     end
 
-    return string.format("%.2f%s", scaled, names[index])
+    return string.format("%.2f%s", scaled, NUMBER_NAMES[index])
 end
 
 local function updateSmartStatus(decision)
@@ -1934,6 +1966,21 @@ local function smartTick()
         affordable = true
     end
 
+    local held, holdReason = nil, nil
+    if spendGate then
+        held, holdReason = spendGate()
+    end
+
+    if held then
+        updateSmartStatus(string.format(
+            "holding %s (%s) - %s",
+            choice,
+            costText,
+            holdReason or "saving for rebirth"
+        ))
+        return
+    end
+
     if not affordable then
         updateSmartStatus(string.format(
             "need %s for %s - button is red (gap %s/s)",
@@ -1990,6 +2037,271 @@ local function stopSmart()
         pcall(task.cancel, smartThread)
         smartThread = nil
     end
+end
+
+-- Income + smart rebirth ------------------------------------------------------
+-- Cash comes from the label the game rewrites on every change:
+--   PlayerGui.Main.Currencies.Cash.List.Amount   "$1.23M"
+-- The price of the next rebirth comes from a mirror of
+-- Modules.Shared.Chickens.GetRebirthReq (a static table; executors cannot
+-- require it), with the panel copy "$1.2M / 5M" in Rebirth.Frame.Main.Progress
+-- as the fallback so a table change cannot leave this blind.
+--
+-- Money gained per second is an exponential average of the positive steps of the
+-- cash label. Negative steps are spending, so they fade the estimate instead of
+-- dragging it down; that keeps the number close to gross income whether or not
+-- the buy loops are running.
+--
+-- While the hold is on, the buy-chicken loop, the buy-tier loop and the sell
+-- speed buyer all skip their purchases, so cash only goes up until the rebirth
+-- price is met.
+
+-- Index is rebirth + 2 (entry 1 is the placeholder), same as GetRebirthReq.
+local REBIRTH_REQ = {
+    0, 1e6, 5e8, 7.5e10, 2e13, 8e14, 4e16, 1.5e18, 7.5e19, 2.5e21,
+    9e22, 3e24, 1.5e26, 5e27, 2e29, 2.5e31, 5e33, 8e35, 1.5e38, 3e40,
+    2.35e42, 2.25e44, 2.25e46, 2.35e48, 2.7e50, 3.25e52, 4.2e54, 5.85e56,
+    8.2e58, 1.4e61, 2.45e63, 4.5e65, 8.65e67, 1.75e70, 3.7e72, 8.1e74,
+    1.86e77, 4.45e79, 1.1e82, 2.8e84, 7.45e86,
+}
+
+local INCOME_SAMPLE = 1
+local INCOME_ALPHA = 0.25
+-- Spending seconds must not drag the estimate down (that is what makes the hold
+-- under-trigger), so only a real drought erodes it.
+local INCOME_STALE_AFTER = 30
+local INCOME_STALE_DECAY = 0.9
+
+local income = {
+    perSec = 0,
+    samples = 0,
+    cash = nil,
+    lastCash = nil,
+    lastAt = 0,
+    lastGainAt = 0,
+}
+
+local rebirthSmart = {
+    enabled = false,
+    waitMinutes = 15,
+    held = false,
+    reason = "off",
+    cash = nil,
+    cost = nil,
+    remaining = nil,
+    eta = nil,
+}
+
+local smartRebirthStatus = nil
+
+local function readCash()
+    local gui = getPlayerGui()
+    local main = gui and gui:FindFirstChild("Main")
+    local amount = main and getUI(main, "Currencies", "Cash", "List", "Amount")
+
+    if not amount then
+        return nil
+    end
+
+    return parseCompact(amount.Text)
+end
+
+local function readRebirthCount()
+    local gui = getPlayerGui()
+    local main = gui and gui:FindFirstChild("Main")
+    local amount = main and getUI(main, "Currencies", "Rebirths", "Amount")
+
+    if not amount then
+        return nil
+    end
+
+    local value = parseCompact(amount.Text)
+
+    return value and math.floor(value) or nil
+end
+
+-- "$1.23M / 5.67M" -> 1.23e6, 5.67e6
+local function readPanelRebirth()
+    local gui = getPlayerGui()
+    local screen = gui and gui:FindFirstChild("Rebirth")
+    local main = screen and getUI(screen, "Frame", "Main")
+    local amount = main and getUI(main, "Progress", "Amount")
+    local text = amount and tostring(amount.Text or "") or ""
+    local left, right = text:match("([%d%.%,%a]+)%s*/%s*([%d%.%,%a]+)")
+
+    if not left then
+        return nil, nil
+    end
+
+    return parseCompact(left), parseCompact(right)
+end
+
+local function readRebirthCost()
+    local count = readRebirthCount()
+
+    if count then
+        local cost = REBIRTH_REQ[count + 2]
+
+        if cost and cost > 0 then
+            return cost
+        end
+    end
+
+    local _, panelCost = readPanelRebirth()
+
+    return panelCost
+end
+
+local function sampleIncome()
+    local cash = readCash()
+
+    if not cash then
+        return
+    end
+
+    local now = os.clock()
+
+    if income.lastCash and income.lastAt > 0 then
+        local delta = cash - income.lastCash
+        local elapsed = now - income.lastAt
+
+        if elapsed > 0 then
+            if delta > 0 then
+                local instant = delta / elapsed
+                local alpha = income.samples < 2 and 1 or INCOME_ALPHA
+
+                income.perSec = income.perSec + (instant - income.perSec) * alpha
+                income.samples += 1
+                income.lastGainAt = now
+            elseif now - income.lastGainAt > INCOME_STALE_AFTER then
+                -- nothing gained for a while: the old rate is a lie, erode it
+                income.perSec = income.perSec * INCOME_STALE_DECAY
+            end
+        end
+    end
+
+    income.lastCash = cash
+    income.lastAt = now
+    income.cash = cash
+end
+
+local function refreshRebirthSmart()
+    local cash = income.cash
+    local cost = readRebirthCost()
+
+    rebirthSmart.cash = cash
+    rebirthSmart.cost = cost
+    rebirthSmart.remaining = (cost and cash) and (cost - cash) or nil
+
+    if not rebirthSmart.enabled then
+        rebirthSmart.held = false
+        rebirthSmart.reason = "off"
+        return
+    end
+
+    if not rebirth.running then
+        rebirthSmart.held = false
+        rebirthSmart.reason = "auto rebirth is off"
+        return
+    end
+
+    if not cost or not cash then
+        rebirthSmart.held = false
+        rebirthSmart.reason = "waiting for the cash / rebirth readout"
+        return
+    end
+
+    local remaining = rebirthSmart.remaining
+
+    if remaining <= 0 then
+        rebirthSmart.held = false
+        rebirthSmart.eta = 0
+        rebirthSmart.reason = "price is met - spending allowed"
+        return
+    end
+
+    local rate = income.perSec
+
+    if rate <= 0 then
+        rebirthSmart.held = false
+        rebirthSmart.eta = nil
+        rebirthSmart.reason = "no income measured yet"
+        return
+    end
+
+    local eta = remaining / rate
+    rebirthSmart.eta = eta
+
+    if eta <= rebirthSmart.waitMinutes * 60 then
+        rebirthSmart.held = true
+        rebirthSmart.reason = string.format(
+            "holding - rebirth in %s, inside the %dm window",
+            formatClock(eta),
+            rebirthSmart.waitMinutes
+        )
+    else
+        rebirthSmart.held = false
+        rebirthSmart.reason = string.format(
+            "spending - rebirth is %s away, outside the %dm window",
+            formatClock(eta),
+            rebirthSmart.waitMinutes
+        )
+    end
+end
+
+local function updateSmartRebirthStatus()
+    if not smartRebirthStatus then
+        return
+    end
+
+    -- Below 1/s the integer formatter would just say "0", which reads as broken.
+    local rateText = income.perSec >= 1
+        and formatNumber(income.perSec)
+        or string.format("%.2f", income.perSec)
+
+    smartRebirthStatus:Set({
+        Title = "Smart rebirth",
+        Content = string.format(
+            "income: %s/s  (%d samples)\ncash: %s   price: %s\nleft: %s   eta: %s\n%s",
+            rateText,
+            income.samples,
+            formatNumber(rebirthSmart.cash),
+            formatNumber(rebirthSmart.cost),
+            formatNumber(rebirthSmart.remaining),
+            rebirthSmart.eta and formatClock(rebirthSmart.eta) or "?",
+            rebirthSmart.held
+                and ("HOLDING - " .. tostring(rebirthSmart.reason))
+                or tostring(rebirthSmart.reason)
+        ),
+    })
+end
+
+spendGate = function()
+    return rebirthSmart.held, rebirthSmart.reason
+end
+
+local incomeThread = nil
+
+local function startIncomeMonitor()
+    if incomeThread then
+        return
+    end
+
+    incomeThread = task.spawn(function()
+        while true do
+            local done, err = pcall(function()
+                sampleIncome()
+                refreshRebirthSmart()
+                updateSmartRebirthStatus()
+            end)
+
+            if not done then
+                warnOnce("income-tick", "income tick failed: " .. tostring(err))
+            end
+
+            task.wait(INCOME_SAMPLE)
+        end
+    end)
 end
 
 -- Free money: group reward ------------------------------------------------
@@ -2368,6 +2680,15 @@ local function tierTick(force)
     if not open then
         updateTierStatus(text)
         return
+    end
+
+    if not force and spendGate then
+        local held, reason = spendGate()
+
+        if held then
+            updateTierStatus("paused - " .. tostring(reason or "saving for rebirth"))
+            return
+        end
     end
 
     if not force and os.clock() - tier.lastTryAt < TIER_RETRY_FLOOR then
@@ -3166,6 +3487,50 @@ RewardsTab:CreateButton({
     end,
 })
 
+RewardsTab:CreateSection("Smart rebirth")
+
+smartRebirthStatus = RewardsTab:CreateParagraph({
+    Title = "Smart rebirth",
+    Content = "idle",
+})
+
+RewardsTab:CreateToggle({
+    Name = "Hold spending to save for rebirth",
+    CurrentValue = false,
+    Flag = "smartRebirth",
+    Callback = function(enabled)
+        rebirthSmart.enabled = enabled
+        refreshRebirthSmart()
+        updateSmartRebirthStatus()
+
+        Rayfield:Notify({
+            Title = "Smart rebirth",
+            Content = enabled
+                and string.format(
+                    "buying chickens, sell speed and buy tier pause while rebirth is within %dm of income",
+                    rebirthSmart.waitMinutes
+                )
+                or "spending is no longer held",
+            Duration = 3,
+            Image = 4483362458,
+        })
+    end,
+})
+
+RewardsTab:CreateSlider({
+    Name = "Save-for-rebirth window",
+    Range = { 1, 15 },
+    Increment = 1,
+    Suffix = "m",
+    CurrentValue = rebirthSmart.waitMinutes,
+    Flag = "smartRebirthWindow",
+    Callback = function(value)
+        rebirthSmart.waitMinutes = math.floor(value)
+        refreshRebirthSmart()
+        updateSmartRebirthStatus()
+    end,
+})
+
 RewardsTab:CreateSection("Free money")
 
 groupStatus = RewardsTab:CreateParagraph({
@@ -3736,9 +4101,15 @@ shared.ChickenFarmMain = {
     saveConfig = saveConfig,
     loadConfig = loadConfig,
     configInfo = configInfo,
+    income = income,
+    rebirthSmart = rebirthSmart,
 }
 
-print("[chicken-farm-main] loaded - tabs: Farm | Eggs | Rewards | Session, tier + group reward + saved settings ready")
+print("[chicken-farm-main] loaded - tabs: Farm | Eggs | Rewards | Session, tier + group reward + smart rebirth + saved settings ready")
+
+-- Runs for the whole session: it measures income even while the hold is off, so
+-- the first decision after enabling smart rebirth is not blind.
+startIncomeMonitor()
 
 updateConfigStatus()
 
