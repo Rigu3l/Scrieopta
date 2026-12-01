@@ -67,6 +67,11 @@ local HttpService       = game:GetService("HttpService")
 local LocalPlayer = Players.LocalPlayer
 local shared = getgenv and getgenv() or _G
 
+-- Every tuning constant hangs off this table. The main chunk runs close to
+-- Luau's 200-local ceiling, and 31 separate top-level constants was a big slice
+-- of that budget; one table buys the room back.
+local K = {}
+
 if shared.ChickenFarmMain then
     pcall(shared.ChickenFarmMain.destroy)
     shared.ChickenFarmMain = nil
@@ -90,20 +95,20 @@ if type(Rayfield.LoadConfiguration) == "function" then
     Rayfield.LoadConfiguration = function() end
 end
 
-local COMMAND_INTERVAL = 1
-local WAYPOINT_TIMEOUT = 12
-local WALK_REACH_DISTANCE = 4
+K.COMMAND_INTERVAL = 1
+K.WAYPOINT_TIMEOUT = 12
+K.WALK_REACH_DISTANCE = 4
 
-local WAYPOINTS = {
+K.WAYPOINTS = {
     Vector3.new(-1, 2, -148),  -- pos1
     Vector3.new(-1, 2, -154),  -- pos2
     Vector3.new(-10, 2, -154), -- pos3
     Vector3.new(-10, 2, -148), -- pos4
 }
 
-local BUY_AMOUNTS = { 1, 5, 25, 100, 1000 }
+K.BUY_AMOUNTS = { 1, 5, 25, 100, 1000 }
 
-local LOOP_KEYS = {
+K.LOOP_KEYS = {
     "depositEggs",
     "collectCash",
     "mergeChickens",
@@ -117,7 +122,7 @@ local state = {
     buyChickens = false,
     walking = false,
     walkPause = 0.2,
-    interval = COMMAND_INTERVAL,
+    interval = K.COMMAND_INTERVAL,
     buyAmount = 1,
 }
 
@@ -145,14 +150,14 @@ local warned = {}
 -- Everything that spends cash on a timer asks it first, so one switch can park
 -- the buy loops and the sell-speed buyer without stopping them.
 local spendGate = nil
-local SPEND_LOOPS = { buyChickens = true, tierUpgrade = true }
+K.SPEND_LOOPS = { buyChickens = true, tierUpgrade = true }
 local walkStatus = nil
 
 local smartThread = nil
 local smartStatus = nil
 local smartLog = nil
 
-local HITBOX_NAME = "ScrieoptaHitbox"
+K.HITBOX_NAME = "ScrieoptaHitbox"
 
 local hitboxState = {
     enabled = false,
@@ -216,7 +221,7 @@ local function startLoop(key, buildArgs)
         while state[key] do
             local held = false
 
-            if SPEND_LOOPS[key] and spendGate then
+            if K.SPEND_LOOPS[key] and spendGate then
                 held = spendGate()
             end
 
@@ -295,7 +300,7 @@ local function walkTo(position, timeout)
             return false
         end
 
-        if (root.Position - position).Magnitude <= WALK_REACH_DISTANCE then
+        if (root.Position - position).Magnitude <= K.WALK_REACH_DISTANCE then
             reached = true
             break
         end
@@ -317,13 +322,13 @@ local function startWalking()
 
     walkThread = task.spawn(function()
         repeat
-            for index, waypoint in ipairs(WAYPOINTS) do
+            for index, waypoint in ipairs(K.WAYPOINTS) do
                 if not state.walking then
                     break
                 end
 
                 updateWalkStatus(string.format("walking to pos%d", index))
-                local reached = walkTo(waypoint, WAYPOINT_TIMEOUT)
+                local reached = walkTo(waypoint, K.WAYPOINT_TIMEOUT)
 
                 if not state.walking then
                     break
@@ -367,9 +372,9 @@ end
 --   Walk - Humanoid:MoveTo, valid under distance or line-of-sight checks
 --   Pull - egg pivoted onto the character, client side only
 
-local EGG_PRIORITY = { [1] = 1, [2] = 2, [3] = 3, [4] = 4, [5] = 5 }
-local EGG_PROBE_STATS = { "EggsProcessing", "EggsCollected", "TotalEggs", "Cash" }
-local EGG_TYPE_NAMES = { [1] = "Normal", [2] = "Golden", [3] = "Diamond", [4] = "Rainbow", [5] = "Void" }
+K.EGG_PRIORITY = { [1] = 1, [2] = 2, [3] = 3, [4] = 4, [5] = 5 }
+K.EGG_PROBE_STATS = { "EggsProcessing", "EggsCollected", "TotalEggs", "Cash" }
+K.EGG_TYPE_NAMES = { [1] = "Normal", [2] = "Golden", [3] = "Diamond", [4] = "Rainbow", [5] = "Void" }
 
 local egg = {
     running = false,
@@ -476,7 +481,7 @@ local function eggSnapshot()
         return snapshot
     end
 
-    for _, name in ipairs(EGG_PROBE_STATS) do
+    for _, name in ipairs(K.EGG_PROBE_STATS) do
         local read, value = pcall(stats.GetValue, stats, name)
         if read and type(value) == "number" then
             snapshot[name] = value
@@ -574,7 +579,7 @@ local function eggScan(root, reach)
                         model = model,
                         position = position,
                         distance = distance,
-                        priority = EGG_PRIORITY[model:GetAttribute("Type") or 1] or 1,
+                        priority = K.EGG_PRIORITY[model:GetAttribute("Type") or 1] or 1,
                     }
                 end
             end
@@ -623,7 +628,7 @@ local function fireEgg(model)
 
     logEgg(string.format(
         "%s egg (tier %s) - %s",
-        EGG_TYPE_NAMES[model:GetAttribute("Type") or 1] or "Normal",
+        K.EGG_TYPE_NAMES[model:GetAttribute("Type") or 1] or "Normal",
         tostring(model:GetAttribute("Tier")),
         model.Name
     ))
@@ -677,7 +682,7 @@ local function eggWalkStep(root, humanoid)
 
         updateEggStatus(string.format(
             "walking to %s egg, %d studs",
-            EGG_TYPE_NAMES[target.model:GetAttribute("Type") or 1] or "Normal",
+            K.EGG_TYPE_NAMES[target.model:GetAttribute("Type") or 1] or "Normal",
             math.floor(target.distance)
         ))
     end
@@ -794,8 +799,8 @@ end
 -- The same Available flag is false while the Rebirth gate is locked, so nothing
 -- fires early.
 
-local OBBY_REACH = 8
-local OBBY_MIN_RETRY = 5
+K.OBBY_REACH = 8
+K.OBBY_MIN_RETRY = 5
 
 local obby = {
     running = false,
@@ -806,7 +811,7 @@ local obby = {
     note = "idle",
     gateText = nil,
     lastResult = "none yet",
-    lastTryAt = -OBBY_MIN_RETRY,
+    lastTryAt = -K.OBBY_MIN_RETRY,
 }
 
 local obbyThread = nil
@@ -927,7 +932,7 @@ local function walkToObbyReward()
         return false
     end
 
-    if (root.Position - hitbox.Position).Magnitude <= OBBY_REACH then
+    if (root.Position - hitbox.Position).Magnitude <= K.OBBY_REACH then
         humanoid:MoveTo(root.Position)
         return true
     end
@@ -950,7 +955,7 @@ local function obbyTick(force)
         return
     end
 
-    if not force and os.clock() - obby.lastTryAt < OBBY_MIN_RETRY then
+    if not force and os.clock() - obby.lastTryAt < K.OBBY_MIN_RETRY then
         updateObbyStatus("gate open - waiting out the retry floor")
         return
     end
@@ -1016,17 +1021,17 @@ end
 -- up one. Rebirth readiness is the subtitle the game rewrites on every cash
 -- change: "Requirement:" affordable, "Requirement" short, "Max rebirth!" done.
 
-local PLAYTIME_TIMES = {
+K.PLAYTIME_TIMES = {
     60, 180, 300, 600, 900, 1320, 1800, 2400, 3000, 3600, 4500, 5100, 6000, 7200, 10800,
 }
-local PLAYTIME_REFRESH = 30
-local INDEX_MILESTONE_COUNT = 26
-local INDEX_STEP = 5
-local INDEX_ATTEMPTS_PER_TICK = 3
-local INDEX_SPECIALS = {
+K.PLAYTIME_REFRESH = 30
+K.INDEX_MILESTONE_COUNT = 26
+K.INDEX_STEP = 5
+K.INDEX_ATTEMPTS_PER_TICK = 3
+K.INDEX_SPECIALS = {
     "Golden", "Spooky", "Pumpkin", "Pie", "Corn", "Scarecrow", "Pilgrim", "Turkey",
 }
-local REBIRTH_MIN_RETRY = 5
+K.REBIRTH_MIN_RETRY = 5
 
 local playtime = {
     running = false,
@@ -1061,7 +1066,7 @@ local rebirth = {
     progressText = nil,
     note = "idle",
     lastResult = "none yet",
-    lastTryAt = -REBIRTH_MIN_RETRY,
+    lastTryAt = -K.REBIRTH_MIN_RETRY,
 }
 
 local playtimeThread = nil
@@ -1187,7 +1192,7 @@ local function updatePlaytimeStatus(note)
     local nextIndex = nil
     local remaining = 0
 
-    for index, seconds in ipairs(PLAYTIME_TIMES) do
+    for index, seconds in ipairs(K.PLAYTIME_TIMES) do
         if not playtime.claimed[index] then
             nextIndex = index
             remaining = seconds - elapsed
@@ -1220,7 +1225,7 @@ local function updatePlaytimeStatus(note)
 end
 
 local function playtimeTick(force)
-    if force or playtime.elapsed == nil or os.clock() - playtime.fetchedAt > PLAYTIME_REFRESH then
+    if force or playtime.elapsed == nil or os.clock() - playtime.fetchedAt > K.PLAYTIME_REFRESH then
         fetchPlaytime()
     end
 
@@ -1231,7 +1236,7 @@ local function playtimeTick(force)
         return
     end
 
-    for index, seconds in ipairs(PLAYTIME_TIMES) do
+    for index, seconds in ipairs(K.PLAYTIME_TIMES) do
         if not playtime.claimed[index] then
             if elapsed + 0.5 < seconds then
                 break
@@ -1325,7 +1330,7 @@ local function readIndexCounts()
     local readSpecial, specialIndex = pcall(stats.GetValue, stats, "SpecialIndex")
 
     if readSpecial and type(specialIndex) == "table" then
-        for _, key in ipairs(INDEX_SPECIALS) do
+        for _, key in ipairs(K.INDEX_SPECIALS) do
             if specialIndex[key] then
                 count = count + 1
             end
@@ -1373,7 +1378,7 @@ local function logIndex(message)
 end
 
 local function nextIndexMilestone()
-    for milestone = 1, INDEX_MILESTONE_COUNT do
+    for milestone = 1, K.INDEX_MILESTONE_COUNT do
         if not indexRewards.claimed[milestone] then
             return milestone
         end
@@ -1401,7 +1406,7 @@ local function updateIndexStatus(note)
             indexRewards.claims,
             indexRewards.tries,
             indexRewards.discovered and tostring(indexRewards.discovered) or "unknown",
-            target and string.format("#%d needs %d", target, target * INDEX_STEP) or "all claimed",
+            target and string.format("#%d needs %d", target, target * K.INDEX_STEP) or "all claimed",
             indexRewards.gateText or "not read yet",
             indexRewards.note or "idle"
         ),
@@ -1424,7 +1429,7 @@ local function indexTick()
 
     indexRewards.discovered = readIndexCounts() or indexRewards.discovered
 
-    for _ = 1, INDEX_ATTEMPTS_PER_TICK do
+    for _ = 1, K.INDEX_ATTEMPTS_PER_TICK do
         local target = nextIndexMilestone()
 
         if not target then
@@ -1546,7 +1551,7 @@ local function rebirthTick(force)
         return
     end
 
-    if not force and os.clock() - rebirth.lastTryAt < REBIRTH_MIN_RETRY then
+    if not force and os.clock() - rebirth.lastTryAt < K.REBIRTH_MIN_RETRY then
         updateRebirthStatus("ready - waiting out the retry floor")
         return
     end
@@ -1688,7 +1693,7 @@ local function buildHitbox()
     end
 
     local part = Instance.new("Part")
-    part.Name = HITBOX_NAME
+    part.Name = K.HITBOX_NAME
     part.Size = Vector3.new(hitboxState.size, hitboxState.size, hitboxState.size)
     part.CFrame = root.CFrame
     part.Transparency = 1
@@ -1710,24 +1715,24 @@ end
 -- Everything here reads the plot UI the game already updates, so it works
 -- without require(Paper) (executors refuse that with a capability error).
 
-local SMART_TICK = 1
-local AFFORDABLE_COLOR = Color3.fromRGB(101, 184, 65)
-local COLOR_TOLERANCE = 0.02
+K.SMART_TICK = 1
+K.AFFORDABLE_COLOR = Color3.fromRGB(101, 184, 65)
+K.COLOR_TOLERANCE = 0.02
 
 -- Mirrors ReplicatedStorage.Paper.Shared.Number: K, M, B, T then two-letter
 -- groups, every step x1000. Reading the game's own labels depends on this being
 -- exact, so the list is kept in order instead of hand-written pairs.
-local NUMBER_NAMES = {
+K.NUMBER_NAMES = {
     "K", "M", "B", "T", "Qd", "Qn", "Sx", "Sp", "Oc", "No", "De",
     "UDe", "DDe", "TDe", "QdDe", "QnDe", "SxDe", "SpDe", "OcDe", "NoDe",
     "Vt", "UVt", "DVt", "TVt", "QdVt", "QnVt", "SxVt", "SpVt", "OcVt", "NoVt",
     "Tg", "UTg", "DTg", "TTg", "QdTg", "QnTg", "SxTg", "SpTg", "OcTg", "NoTg",
 }
 
-local SUFFIXES = {}
+K.SUFFIXES = {}
 
-for index, name in ipairs(NUMBER_NAMES) do
-    SUFFIXES[string.lower(name)] = 1000 ^ index
+for index, name in ipairs(K.NUMBER_NAMES) do
+    K.SUFFIXES[string.lower(name)] = 1000 ^ index
 end
 
 -- "1,234" -> 1234, "12.5K" -> 12500, "12.5K per second" -> 12500
@@ -1748,7 +1753,7 @@ local function parseCompact(text)
         return nil
     end
 
-    local multiplier = SUFFIXES[string.lower(suffix or "")]
+    local multiplier = K.SUFFIXES[string.lower(suffix or "")]
     if multiplier then
         value = value * multiplier
     end
@@ -1811,11 +1816,11 @@ local function matchesColor(color, target)
         + math.abs(color.G - target.G)
         + math.abs(color.B - target.B)
 
-    return diff <= COLOR_TOLERANCE * 3
+    return diff <= K.COLOR_TOLERANCE * 3
 end
 
 local function isAffordableColor(color)
-    return matchesColor(color, AFFORDABLE_COLOR)
+    return matchesColor(color, K.AFFORDABLE_COLOR)
 end
 
 local function isAffordable(button)
@@ -1875,12 +1880,12 @@ local function formatNumber(value)
     local index = 0
     local scaled = value
 
-    while scaled >= 1000 and index < #NUMBER_NAMES do
+    while scaled >= 1000 and index < #K.NUMBER_NAMES do
         scaled = scaled / 1000
         index = index + 1
     end
 
-    return string.format("%.2f%s", scaled, NUMBER_NAMES[index])
+    return string.format("%.2f%s", scaled, K.NUMBER_NAMES[index])
 end
 
 local function updateSmartStatus(decision)
@@ -2024,7 +2029,7 @@ local function startSmart()
             if not done then
                 warnOnce("smart-tick", "smart tick failed: " .. tostring(err))
             end
-            task.wait(SMART_TICK)
+            task.wait(K.SMART_TICK)
         end
         smartThread = nil
     end)
@@ -2055,6 +2060,13 @@ end
 -- While the hold is on, the buy-chicken loop, the buy-tier loop and the sell
 -- speed buyer all skip their purchases, so cash only goes up until the rebirth
 -- price is met.
+--
+-- Wrapped in a closure on purpose: the main chunk sits right under Luau's 200
+-- local ceiling, so this block keeps its working state in its own register
+-- window and the rest of the script only sees the sr.* handle.
+
+local sr = (function()
+local M = {}
 
 -- Index is rebirth + 2 (entry 1 is the placeholder), same as GetRebirthReq.
 local REBIRTH_REQ = {
@@ -2092,7 +2104,7 @@ local rebirthSmart = {
     eta = nil,
 }
 
-local smartRebirthStatus = nil
+M.status = nil
 
 local function readCash()
     local gui = getPlayerGui()
@@ -2250,7 +2262,7 @@ local function refreshRebirthSmart()
 end
 
 local function updateSmartRebirthStatus()
-    if not smartRebirthStatus then
+    if not M.status then
         return
     end
 
@@ -2259,7 +2271,7 @@ local function updateSmartRebirthStatus()
         and formatNumber(income.perSec)
         or string.format("%.2f", income.perSec)
 
-    smartRebirthStatus:Set({
+    M.status:Set({
         Title = "Smart rebirth",
         Content = string.format(
             "income: %s/s  (%d samples)\ncash: %s   price: %s\nleft: %s   eta: %s\n%s",
@@ -2304,6 +2316,15 @@ local function startIncomeMonitor()
     end)
 end
 
+M.income = income
+M.state = rebirthSmart
+M.refresh = refreshRebirthSmart
+M.updateStatus = updateSmartRebirthStatus
+M.start = startIncomeMonitor
+
+return M
+end)()
+
 -- Free money: group reward ------------------------------------------------
 -- The pad pays on the game's own 600s cooldown (Tables/IncomeRewards:
 -- Group.Cooldown = 600) and the game paints its Button green exactly while the
@@ -2312,9 +2333,9 @@ end
 -- The timer label also spells out the state: "Claim now!", a countdown, or
 -- "Finish the tutorial!" while the pad is still locked.
 
-local GROUP_COOLDOWN = 600
-local GROUP_RETRY_FLOOR = 5
-local GROUP_REJECT_BACKOFF = 60
+K.GROUP_COOLDOWN = 600
+K.GROUP_RETRY_FLOOR = 5
+K.GROUP_REJECT_BACKOFF = 60
 
 local groupReward = {
     running = false,
@@ -2327,7 +2348,7 @@ local groupReward = {
     nextAt = nil,
     note = "idle",
     lastResult = "none yet",
-    lastTryAt = -GROUP_RETRY_FLOOR,
+    lastTryAt = -K.GROUP_RETRY_FLOOR,
 }
 
 local groupThread = nil
@@ -2460,7 +2481,7 @@ local function groupTick(force)
         return
     end
 
-    if not force and os.clock() - groupReward.lastTryAt < GROUP_RETRY_FLOOR then
+    if not force and os.clock() - groupReward.lastTryAt < K.GROUP_RETRY_FLOOR then
         updateGroupStatus("ready - waiting out the retry floor")
         return
     end
@@ -2474,14 +2495,14 @@ local function groupTick(force)
         groupReward.claims = groupReward.claims + 1
         groupReward.total = groupReward.total + amount
         groupReward.rejects = 0
-        groupReward.nextAt = os.clock() + GROUP_COOLDOWN
+        groupReward.nextAt = os.clock() + K.GROUP_COOLDOWN
         logGroup(string.format("#%d %s", groupReward.claims, message))
         updateGroupStatus("claimed - " .. message)
         return
     end
 
     groupReward.rejects = groupReward.rejects + 1
-    groupReward.nextAt = os.clock() + (groupReward.rejects >= 2 and GROUP_REJECT_BACKOFF or GROUP_RETRY_FLOOR)
+    groupReward.nextAt = os.clock() + (groupReward.rejects >= 2 and K.GROUP_REJECT_BACKOFF or K.GROUP_RETRY_FLOOR)
     logGroup(string.format("#%d rejected - %s", groupReward.tries, message))
     updateGroupStatus("rejected - " .. message)
 end
@@ -2528,9 +2549,9 @@ end
 --   Button.UI.Cost      "$price", or "[REQ: Rebirth N]" once the cap is hit
 --   InvokeServer("Upgrade Buy Tier Level") -> ok, message
 
-local TIER_READY_COLOR = Color3.fromRGB(176, 61, 184)
-local TIER_RETRY_FLOOR = 1
-local TIER_REJECT_BACKOFF = 10
+K.TIER_READY_COLOR = Color3.fromRGB(176, 61, 184)
+K.TIER_RETRY_FLOOR = 1
+K.TIER_REJECT_BACKOFF = 10
 
 local tier = {
     running = false,
@@ -2544,7 +2565,7 @@ local tier = {
     maxed = false,
     note = "idle",
     lastResult = "none yet",
-    lastTryAt = -TIER_RETRY_FLOOR,
+    lastTryAt = -K.TIER_RETRY_FLOOR,
 }
 
 local tierThread = nil
@@ -2598,7 +2619,7 @@ local function readTierGate()
         tier.nextLevel = nextText
     end
 
-    if matchesColor(button.Color, TIER_READY_COLOR) then
+    if matchesColor(button.Color, K.TIER_READY_COLOR) then
         return true, string.format("%s -> %s", curText ~= "" and curText or "?", nextText ~= "" and nextText or "?")
     end
 
@@ -2691,7 +2712,7 @@ local function tierTick(force)
         end
     end
 
-    if not force and os.clock() - tier.lastTryAt < TIER_RETRY_FLOOR then
+    if not force and os.clock() - tier.lastTryAt < K.TIER_RETRY_FLOOR then
         updateTierStatus("ready - waiting out the retry floor")
         return
     end
@@ -2710,7 +2731,7 @@ local function tierTick(force)
     end
 
     tier.rejects = tier.rejects + 1
-    tier.lastTryAt = os.clock() + (tier.rejects >= 2 and TIER_REJECT_BACKOFF or 0)
+    tier.lastTryAt = os.clock() + (tier.rejects >= 2 and K.TIER_REJECT_BACKOFF or 0)
     logTier(string.format("#%d rejected - %s", tier.tries, message))
     updateTierStatus("rejected - " .. message)
 end
@@ -2823,7 +2844,7 @@ end)
 FarmTab:CreateSection("Chickens")
 
 local amountOptions = {}
-for _, amount in ipairs(BUY_AMOUNTS) do
+for _, amount in ipairs(K.BUY_AMOUNTS) do
     amountOptions[#amountOptions + 1] = tostring(amount)
 end
 
@@ -3489,7 +3510,7 @@ RewardsTab:CreateButton({
 
 RewardsTab:CreateSection("Smart rebirth")
 
-smartRebirthStatus = RewardsTab:CreateParagraph({
+sr.status = RewardsTab:CreateParagraph({
     Title = "Smart rebirth",
     Content = "idle",
 })
@@ -3499,16 +3520,16 @@ RewardsTab:CreateToggle({
     CurrentValue = false,
     Flag = "smartRebirth",
     Callback = function(enabled)
-        rebirthSmart.enabled = enabled
-        refreshRebirthSmart()
-        updateSmartRebirthStatus()
+        sr.state.enabled = enabled
+        sr.refresh()
+        sr.updateStatus()
 
         Rayfield:Notify({
             Title = "Smart rebirth",
             Content = enabled
                 and string.format(
                     "buying chickens, sell speed and buy tier pause while rebirth is within %dm of income",
-                    rebirthSmart.waitMinutes
+                    sr.state.waitMinutes
                 )
                 or "spending is no longer held",
             Duration = 3,
@@ -3522,12 +3543,12 @@ RewardsTab:CreateSlider({
     Range = { 1, 15 },
     Increment = 1,
     Suffix = "m",
-    CurrentValue = rebirthSmart.waitMinutes,
+    CurrentValue = sr.state.waitMinutes,
     Flag = "smartRebirthWindow",
     Callback = function(value)
-        rebirthSmart.waitMinutes = math.floor(value)
-        refreshRebirthSmart()
-        updateSmartRebirthStatus()
+        sr.state.waitMinutes = math.floor(value)
+        sr.refresh()
+        sr.updateStatus()
     end,
 })
 
@@ -3592,6 +3613,12 @@ RewardsTab:CreateButton({
 -- function inside the library, so Rayfield:SaveConfiguration() threw "attempt to
 -- call missing method 'SaveConfiguration'". The flags are serialised here instead,
 -- in the same shape the library's own loader expects, to a path this script owns.
+--
+-- Closure for the same reason as the income block: these helpers are ~20 locals
+-- the main chunk cannot afford. cfg.* is the whole public surface.
+
+local cfg = (function()
+local M = {}
 
 local CONFIG_FOLDER = "Scrieopta"
 local CONFIG_FILE = "ChickenFarmMain"
@@ -3606,7 +3633,7 @@ local AUTOLOAD_PATH = CONFIG_FOLDER .. "/" .. CONFIG_FILE .. ".autoload"
 -- "{}" is what a save writes when no flag was registered - treat it as no save.
 local MIN_CONFIG_BYTES = 3
 
-local configStatus = nil
+M.status = nil
 
 local function fileSize(path)
     local read, size = pcall(function()
@@ -3823,14 +3850,14 @@ local function writeConfig()
 end
 
 local function updateConfigStatus(note)
-    if not configStatus then
+    if not M.status then
         return
     end
 
     local path = pickConfigPath() or CONFIG_PATH
     local size = configFileSize()
 
-    configStatus:Set({
+    M.status:Set({
         Title = "Saved settings",
         Content = string.format(
             "file: %s\nsaved: %s\n%s",
@@ -4006,9 +4033,21 @@ local function deleteConfig()
     })
 end
 
+M.save = saveConfig
+M.load = loadConfig
+M.delete = deleteConfig
+M.autoloadOn = configAutoloadEnabled
+M.setAutoload = setConfigAutoload
+M.currentSize = configFileSize
+M.info = configInfo
+M.updateStatus = updateConfigStatus
+
+return M
+end)()
+
 SessionTab:CreateSection("Settings")
 
-configStatus = SessionTab:CreateParagraph({
+cfg.status = SessionTab:CreateParagraph({
     Title = "Saved settings",
     Content = "reading...",
 })
@@ -4016,27 +4055,27 @@ configStatus = SessionTab:CreateParagraph({
 SessionTab:CreateButton({
     Name = "Save current settings",
     Callback = function()
-        saveConfig(false)
+        cfg.save(false)
     end,
 })
 
 SessionTab:CreateButton({
     Name = "Load saved settings",
     Callback = function()
-        loadConfig(false)
+        cfg.load(false)
     end,
 })
 
 SessionTab:CreateToggle({
     Name = "Auto-load settings on launch",
-    CurrentValue = configAutoloadEnabled(),
+    CurrentValue = cfg.autoloadOn(),
     Flag = "configAutoload",
-    Callback = setConfigAutoload,
+    Callback = cfg.setAutoload,
 })
 
 SessionTab:CreateButton({
     Name = "Delete saved settings",
-    Callback = deleteConfig,
+    Callback = cfg.delete,
 })
 
 SessionTab:CreateSection("Session")
@@ -4044,9 +4083,9 @@ SessionTab:CreateSection("Session")
 local function teardown()
     -- Auto-load users get their live settings flushed on unload, so re-injecting
     -- without pressing Save still keeps the panel the way it was left.
-    if configAutoloadEnabled() then
+    if cfg.autoloadOn() then
         pcall(function()
-            saveConfig(true)
+            cfg.save(true)
         end)
     end
 
@@ -4069,7 +4108,7 @@ local function teardown()
         stopLoop(key)
     end
 
-    for _, key in ipairs(LOOP_KEYS) do
+    for _, key in ipairs(K.LOOP_KEYS) do
         state[key] = false
     end
 
@@ -4098,32 +4137,32 @@ shared.ChickenFarmMain = {
     rebirth = rebirth,
     groupReward = groupReward,
     tier = tier,
-    saveConfig = saveConfig,
-    loadConfig = loadConfig,
-    configInfo = configInfo,
-    income = income,
-    rebirthSmart = rebirthSmart,
+    saveConfig = cfg.save,
+    loadConfig = cfg.load,
+    configInfo = cfg.info,
+    income = sr.income,
+    rebirthSmart = sr.state,
 }
 
 print("[chicken-farm-main] loaded - tabs: Farm | Eggs | Rewards | Session, tier + group reward + smart rebirth + saved settings ready")
 
 -- Runs for the whole session: it measures income even while the hold is off, so
 -- the first decision after enabling smart rebirth is not blind.
-startIncomeMonitor()
+sr.start()
 
-updateConfigStatus()
+cfg.updateStatus()
 
 -- Auto-load runs after every element exists, so the replayed flags land on real
 -- controls and their callbacks start the loops they belong to.
-if configAutoloadEnabled() then
-    if configFileSize() then
-        if loadConfig(true) then
-            updateConfigStatus("restored on launch")
+if cfg.autoloadOn() then
+    if cfg.currentSize() then
+        if cfg.load(true) then
+            cfg.updateStatus("restored on launch")
         else
-            updateConfigStatus("auto-load failed - see console")
+            cfg.updateStatus("auto-load failed - see console")
         end
     else
-        updateConfigStatus("auto-load is on, nothing saved yet")
+        cfg.updateStatus("auto-load is on, nothing saved yet")
     end
 end
 
