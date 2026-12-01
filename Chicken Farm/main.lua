@@ -45,15 +45,16 @@
 -- chicken requirement is met, grey otherwise, and Next reads "[MAX]" at the
 -- rebirth cap.
 --
--- The Session tab saves every Flag to Scrieopta/ChickenFarmMain.json through the
--- library's own config system, and can replay it on launch so a re-inject keeps
--- the same settings.
+-- The Session tab saves every Flag to Scrieopta/ChickenFarmMain.json with its own
+-- serialiser (Rayfield only exposes LoadConfiguration, not SaveConfiguration) and
+-- can replay it on launch so a re-inject keeps the same settings.
 --
 -- Usage:
 --   loadstring(game:HttpGet("https://raw.githubusercontent.com/sidneyy1/Scrieopta/main/Chicken%20Farm/main.lua"))()
 
 local Players           = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService       = game:GetService("HttpService")
 
 local LocalPlayer = Players.LocalPlayer
 local shared = getgenv and getgenv() or _G
@@ -2424,8 +2425,11 @@ local Window = Rayfield:CreateWindow({
     Theme = "Default",
     DisableRayfieldPrompts = true,
     DisableBuildWarnings = true,
+    -- Off on purpose: the Session tab writes its own config file. Rayfield's
+    -- built-in saver is a file-local function, so leaving this on would keep a
+    -- second, unreadable .rfld copy that can drift away from the real settings.
     ConfigurationSaving = {
-        Enabled = true,
+        Enabled = false,
         FolderName = "Scrieopta",
         FileName = "ChickenFarmMain",
     },
@@ -3208,20 +3212,23 @@ RewardsTab:CreateButton({
 })
 
 -- Session: saved settings ----------------------------------------------------
--- The library's own config system already writes every Flag to the folder named
--- in ConfigurationSaving above, so one save covers every tab. Loading replays the
--- values through each element's callback, which is what turns the loops back on.
+-- Rayfield only exposes LoadConfiguration; its SaveConfiguration is a file-local
+-- function inside the library, so Rayfield:SaveConfiguration() threw "attempt to
+-- call missing method 'SaveConfiguration'". Its config path is a private .rfld
+-- file too, so the flags are serialised here instead - same shape the library's
+-- own loader expects, written to one path this script owns.
 
 local CONFIG_FOLDER = "Scrieopta"
 local CONFIG_FILE = "ChickenFarmMain"
 local CONFIG_PATH = CONFIG_FOLDER .. "/" .. CONFIG_FILE .. ".json"
+local LEGACY_PATH = CONFIG_FOLDER .. "/" .. CONFIG_FILE .. ".rfld"
 local AUTOLOAD_PATH = CONFIG_FOLDER .. "/" .. CONFIG_FILE .. ".autoload"
 
 local configStatus = nil
 
-local function configFileSize()
+local function fileSize(path)
     local read, size = pcall(function()
-        return #readfile(CONFIG_PATH)
+        return #readfile(path)
     end)
 
     if read and type(size) == "number" then
@@ -3229,6 +3236,28 @@ local function configFileSize()
     end
 
     return nil
+end
+
+local function fileExists(path)
+    local done, exists = pcall(function()
+        return isfile(path)
+    end)
+
+    return done and exists == true
+end
+
+-- The library-owned file from before this fix, still honoured so old settings
+-- are not thrown away.
+local function legacyConfigSize()
+    if not fileExists(LEGACY_PATH) then
+        return nil
+    end
+
+    return fileSize(LEGACY_PATH)
+end
+
+local function configFileSize()
+    return fileSize(CONFIG_PATH) or legacyConfigSize()
 end
 
 local function configAutoloadEnabled()
@@ -3256,6 +3285,112 @@ local function setConfigAutoload(enabled)
     end
 end
 
+-- Flags are the live element tables: CurrentValue for toggles/sliders/inputs,
+-- CurrentKeybind for keybinds, CurrentOption for dropdowns, Color for pickers.
+local function packFlags()
+    local flags = Rayfield and Rayfield.Flags
+
+    if type(flags) ~= "table" then
+        return nil, "library exposes no Flags table"
+    end
+
+    local data, count = {}, 0
+
+    for name, flag in pairs(flags) do
+        if type(flag) == "table" and type(name) == "string" then
+            local value
+
+            if flag.Type == "ColorPicker" then
+                local color = flag.Color
+
+                if typeof(color) == "Color3" then
+                    value = {
+                        R = math.round(color.R * 255),
+                        G = math.round(color.G * 255),
+                        B = math.round(color.B * 255),
+                    }
+                end
+            else
+                value = flag.CurrentValue
+
+                if value == nil then value = flag.CurrentKeybind end
+                if value == nil then value = flag.CurrentOption end
+                if value == nil then value = flag.Color end
+            end
+
+            if typeof(value) == "Color3" then
+                value = {
+                    R = math.round(value.R * 255),
+                    G = math.round(value.G * 255),
+                    B = math.round(value.B * 255),
+                }
+            end
+
+            if value ~= nil then
+                data[name] = value
+                count += 1
+            end
+        end
+    end
+
+    return data, count
+end
+
+-- Replaying through Flag:Set is what fires each element's Callback, which is how
+-- loading turns the loops back on.
+local function applyFlags(data)
+    local flags = Rayfield and Rayfield.Flags
+    local applied, skipped = 0, 0
+
+    if type(flags) ~= "table" then
+        return 0, 0, "library exposes no Flags table"
+    end
+
+    for name, value in pairs(data) do
+        local flag = flags[name]
+
+        if type(flag) == "table" and type(flag.Set) == "function" then
+            local done = pcall(function()
+                if type(value) == "table" and value.R and value.G and value.B then
+                    flag:Set(Color3.fromRGB(
+                        tonumber(value.R) or 255,
+                        tonumber(value.G) or 255,
+                        tonumber(value.B) or 255
+                    ))
+                else
+                    flag:Set(value)
+                end
+            end)
+
+            if done then
+                applied += 1
+            else
+                skipped += 1
+            end
+        else
+            skipped += 1
+        end
+    end
+
+    return applied, skipped
+end
+
+local function writeConfig()
+    local data, count = packFlags()
+
+    if not data then
+        return false, count
+    end
+
+    if not isfolder(CONFIG_FOLDER) then
+        makefolder(CONFIG_FOLDER)
+    end
+
+    writefile(CONFIG_PATH, HttpService:JSONEncode(data))
+
+    return true, count
+end
+
 local function updateConfigStatus(note)
     if not configStatus then
         return
@@ -3274,60 +3409,147 @@ local function updateConfigStatus(note)
     })
 end
 
-local function saveConfig()
-    local done, err = pcall(function()
-        return Rayfield:SaveConfiguration()
-    end)
+local function saveConfig(quiet)
+    local done, written, count = pcall(writeConfig)
 
-    if done then
-        updateConfigStatus("written just now")
-    else
+    if not done then
+        local err = written
         updateConfigStatus("save failed - " .. tostring(err))
         warn("[chicken-farm-main] save settings failed: " .. tostring(err))
+
+        if not quiet then
+            Rayfield:Notify({
+                Title = "Save settings",
+                Content = "failed - see console",
+                Duration = 3,
+                Image = 4483362458,
+            })
+        end
+
+        return false
     end
 
-    Rayfield:Notify({
-        Title = "Save settings",
-        Content = done and "written to " .. CONFIG_PATH or "failed - see console",
-        Duration = 3,
-        Image = 4483362458,
-    })
-end
+    if not written then
+        -- count holds the reason packFlags bailed out with
+        updateConfigStatus("save failed - " .. tostring(count))
+        warn("[chicken-farm-main] save settings failed: " .. tostring(count))
 
-local function loadConfig()
-    if not configFileSize() then
-        updateConfigStatus("nothing saved yet")
+        if not quiet then
+            Rayfield:Notify({
+                Title = "Save settings",
+                Content = "failed - see console",
+                Duration = 3,
+                Image = 4483362458,
+            })
+        end
+
+        return false
+    end
+
+    updateConfigStatus(string.format("written just now - %d flags", count))
+
+    if not quiet then
         Rayfield:Notify({
-            Title = "Load settings",
-            Content = "no saved settings - use Save first",
+            Title = "Save settings",
+            Content = string.format("%d settings written to %s", count, CONFIG_PATH),
             Duration = 3,
             Image = 4483362458,
         })
-        return
     end
 
-    local done, err = pcall(function()
-        return Rayfield:LoadConfiguration()
+    return true
+end
+
+local function loadConfig(quiet)
+    local path = fileSize(CONFIG_PATH) and CONFIG_PATH or LEGACY_PATH
+
+    if not fileExists(path) then
+        updateConfigStatus("nothing saved yet")
+
+        if not quiet then
+            Rayfield:Notify({
+                Title = "Load settings",
+                Content = "no saved settings - use Save first",
+                Duration = 3,
+                Image = 4483362458,
+            })
+        end
+
+        return false
+    end
+
+    local decoded, data = pcall(function()
+        return HttpService:JSONDecode(readfile(path))
     end)
 
-    if done then
-        updateConfigStatus("restored just now")
-    else
+    if not decoded or type(data) ~= "table" then
+        local err = decoded and "file is not a settings table" or data
         updateConfigStatus("load failed - " .. tostring(err))
         warn("[chicken-farm-main] load settings failed: " .. tostring(err))
+
+        if not quiet then
+            Rayfield:Notify({
+                Title = "Load settings",
+                Content = "failed - see console",
+                Duration = 3,
+                Image = 4483362458,
+            })
+        end
+
+        return false
     end
 
-    Rayfield:Notify({
-        Title = "Load settings",
-        Content = done and "settings restored" or "failed - see console",
-        Duration = 3,
-        Image = 4483362458,
-    })
+    local applied, skipped, reason = applyFlags(data)
+
+    if applied == 0 then
+        local err = reason or "no matching controls"
+        updateConfigStatus("load failed - " .. tostring(err))
+        warn("[chicken-farm-main] load settings failed: " .. tostring(err))
+
+        if not quiet then
+            Rayfield:Notify({
+                Title = "Load settings",
+                Content = "failed - see console",
+                Duration = 3,
+                Image = 4483362458,
+            })
+        end
+
+        return false
+    end
+
+    -- Settings from the library-owned file get copied to this script's own path
+    -- the first time they are replayed.
+    if path == LEGACY_PATH then
+        pcall(writeConfig)
+    end
+
+    updateConfigStatus(string.format(
+        "restored just now - %d applied%s",
+        applied,
+        skipped > 0 and string.format(", %d unknown", skipped) or ""
+    ))
+
+    if not quiet then
+        Rayfield:Notify({
+            Title = "Load settings",
+            Content = string.format("%d settings restored", applied),
+            Duration = 3,
+            Image = 4483362458,
+        })
+    end
+
+    return true
 end
 
 local function deleteConfig()
     local done, err = pcall(function()
-        delfile(CONFIG_PATH)
+        if fileExists(CONFIG_PATH) then
+            delfile(CONFIG_PATH)
+        end
+        if fileExists(LEGACY_PATH) then
+            delfile(LEGACY_PATH)
+        end
     end)
 
     if done then
@@ -3353,12 +3575,16 @@ configStatus = SessionTab:CreateParagraph({
 
 SessionTab:CreateButton({
     Name = "Save current settings",
-    Callback = saveConfig,
+    Callback = function()
+        saveConfig(false)
+    end,
 })
 
 SessionTab:CreateButton({
     Name = "Load saved settings",
-    Callback = loadConfig,
+    Callback = function()
+        loadConfig(false)
+    end,
 })
 
 SessionTab:CreateToggle({
@@ -3376,6 +3602,14 @@ SessionTab:CreateButton({
 SessionTab:CreateSection("Session")
 
 local function teardown()
+    -- Auto-load users get their live settings flushed on unload, so re-injecting
+    -- without pressing Save still keeps the panel the way it was left.
+    if configAutoloadEnabled() then
+        pcall(function()
+            saveConfig(true)
+        end)
+    end
+
     stopWalking()
     stopEggCollect()
     stopObby()
@@ -3436,11 +3670,7 @@ updateConfigStatus()
 -- controls and their callbacks start the loops they belong to.
 if configAutoloadEnabled() then
     if configFileSize() then
-        local loaded = pcall(function()
-            return Rayfield:LoadConfiguration()
-        end)
-
-        if loaded then
+        if loadConfig(true) then
             updateConfigStatus("restored on launch")
         else
             updateConfigStatus("auto-load failed - see console")
