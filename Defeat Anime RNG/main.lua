@@ -262,11 +262,15 @@ local rollState = {
 
 local MAX_RECENT = 12
 
--- Filled in by the auto-buy / purchase-gate section further down. The roll loop
--- and the reveal feed both call through these, and both run after load.
+-- Filled in by the auto-buy / purchase-gate section further down. The roll loop,
+-- the reveal feed and the announce handler all reach these, and all of them are
+-- defined above the section that assigns them.
 local noteReveal = nil
 local gateCheck = nil
 local gateReset = nil
+local modelMutation = nil
+local gate = nil
+local refreshBuyStatus = nil
 
 local statusParagraph = nil
 local recentParagraph = nil
@@ -302,13 +306,14 @@ local function refreshStatus()
     statusParagraph:Set({
         Title = "Roll stats",
         Content = string.format(
-            "state: %s\nmethod: %s\nrolls fired: %d\nreveals seen: %d\nbest: %s\nby rarity: %s%s",
+            "state: %s\nmethod: %s\nrolls fired: %d\nreveals seen: %d\nbest: %s\nby rarity: %s\nbuy: %s%s",
             rollState.running and "running" or "stopped",
             rollState.method,
             rollState.fired,
             rollState.revealed,
             topRarityLabel(),
             #parts > 0 and table.concat(parts, ", ") or "none",
+            gate and gate.pending and ("holding for " .. gate.pending.unit) or "idle",
             rollState.lastError and ("\nlast error: " .. rollState.lastError) or ""
         ),
     })
@@ -545,38 +550,48 @@ local function goToRoller()
     return true
 end
 
--- Result feed. The server tags every revealed unit with REVEAL_TAG and sets a
--- "Rarity" attribute; the model's own Name is the unit.
+-- Result feed. The server tags every revealed unit with REVEAL_TAG, sets a
+-- "Rarity" attribute and, per TutorialClient, a "UnitName" attribute. The model
+-- also carries the stand's own "Buy <unit>" ProximityPrompt, which is what the
+-- tutorial calls CollectText - that prompt is the purchase and it needs no pass.
 local revealConnection = CollectionService:GetInstanceAddedSignal(REVEAL_TAG):Connect(function(instance)
     local base = getOwnBase()
     if base and not instance:IsDescendantOf(base) then
         return
     end
 
-    local name = instance.Name
-    local known = UnitDatabase and UnitDatabase[name] ~= nil
-
     task.defer(function()
         if not instance.Parent then
             return
         end
 
-        local rarity = instance:GetAttribute("Rarity")
+        local name = instance:GetAttribute("UnitName")
 
-        if not known and UnitDatabase and UnitDatabase[instance.Name] then
+        if type(name) ~= "string" or name == "" then
             name = instance.Name
+        end
+
+        local rarity = instance:GetAttribute("Rarity")
+        local mutation = nil
+
+        if modelMutation then
+            mutation = modelMutation(instance)
         end
 
         recordRoll(name, rarity)
 
         if noteReveal then
-            noteReveal(name, instance:GetAttribute("Mutation"))
+            noteReveal(instance, name, mutation)
         end
     end)
 end)
 
 local rareAnnounceConnection = nil
 
+-- RareRollAnnounceEvent args, from RareRollAnnounceController:
+--   (playerName, unitName, rarity, mutation, holderName)
+-- The mutation is the only place it is broadcast in plain text, so it is cached
+-- per unit for a few seconds as a fallback for reveals that do not carry one.
 local function connectAnnounce()
     resolveRemotes()
 
@@ -584,12 +599,27 @@ local function connectAnnounce()
         return
     end
 
-    rareAnnounceConnection = rareAnnounce.OnClientEvent:Connect(function(...)
-        local first = select(1, ...)
-        if first ~= nil then
-            rollState.recent[#rollState.recent + 1] = "announce: " .. tostring(first)
-            refreshRecent()
+    rareAnnounceConnection = rareAnnounce.OnClientEvent:Connect(function(playerName, unitName, rarity, mutation)
+        if type(unitName) ~= "string" or unitName == "" then
+            return
         end
+
+        if type(mutation) == "string" and mutation ~= "" then
+            if gate then
+                gate.announceMutations[unitName] = {
+                    mutation = mutation,
+                    at = os.clock(),
+                }
+            end
+        end
+
+        rollState.recent[#rollState.recent + 1] = string.format(
+            "announce: %s %s%s",
+            unitName,
+            tostring(rarity or "?"),
+            type(mutation) == "string" and (" (" .. mutation .. ")") or ""
+        )
+        refreshRecent()
     end)
 end
 
@@ -752,22 +782,102 @@ local ALL_MUTATIONS = {
 }
 
 ----------------------------------------------------------------------
--- Purchase gate
+-- Purchase gate / local buyer
 ----------------------------------------------------------------------
 --
--- The roll loop stops when a filtered unit is revealed and starts again on the
--- matching proxy Tool appearing in UnitInventoryProxies. A timeout keeps a
--- refused purchase from stopping the farm for good, and a purchase that landed
--- a moment before the display spawned counts as a match.
+-- Auto Buy+ is a gamepass and the whole per-unit filter is inert without it -
+-- that is why the game shows the rows but they do nothing, and why the server
+-- read-back came back empty. The stand does not need the pass. Every reveal
+-- model carries its own ProximityPrompt (TutorialClient watchRoll looks it up
+-- with FindFirstChildWhichIsA on the reveal and calls it "Buy Gobu!"), so firing
+-- that prompt is a real purchase at no pass cost. The gate fires it.
 
-local gate = {
+local MUTATIONS_LONGEST_FIRST = table.clone(ALL_MUTATIONS)
+
+table.sort(MUTATIONS_LONGEST_FIRST, function(a, b)
+    return #a > #b
+end)
+
+local function mutationInText(text)
+    if type(text) ~= "string" or text == "" then
+        return nil
+    end
+
+    for _, name in ipairs(MUTATIONS_LONGEST_FIRST) do
+        if string.find(text, name, 1, true) then
+            return name
+        end
+    end
+
+    return nil
+end
+
+gate = {
     enabled = true,
+    localBuy = true,
+    acceptNoMutation = false,
     timeout = 10,
+    retryEvery = 1.25,
     pending = nil,
     purchasedAt = {},
+    announceMutations = {},
+    noMutationWarned = {},
+    promptsFired = 0,
+    lastReveal = nil,
 }
 
-noteReveal = function(unitName, mutation)
+local function modelUnitName(model)
+    local attribute = model:GetAttribute("UnitName")
+
+    if type(attribute) == "string" and attribute ~= "" then
+        return attribute, "UnitName"
+    end
+
+    return model.Name, "model name"
+end
+
+-- The mutation is on no known attribute, so it is read from every place it can
+-- plausibly live: attributes, any text on the display, then the rare-roll
+-- announcement cache. The first hit wins and the source is reported.
+modelMutation = function(model)
+    for _, attribute in ipairs({ "Mutation", "MutationName", "Mut" }) do
+        local value = model:GetAttribute(attribute)
+
+        if type(value) == "string" and value ~= "" and value ~= "None" then
+            return value, attribute
+        end
+    end
+
+    for _, descendant in ipairs(model:GetDescendants()) do
+        if descendant:IsA("TextLabel") or descendant:IsA("TextButton") or descendant:IsA("TextBox") then
+            local found = mutationInText(descendant.Text)
+
+            if found then
+                return found, "display text"
+            end
+        end
+    end
+
+    local announced = gate.announceMutations[modelUnitName(model)]
+
+    if announced and os.clock() - announced.at <= 8 then
+        return announced.mutation, "roll announce"
+    end
+
+    return nil, "not found"
+end
+
+local function buyPromptOf(model)
+    return model:FindFirstChildWhichIsA("ProximityPrompt", true)
+end
+
+noteReveal = function(model, unitName, mutation)
+    gate.lastReveal = {
+        unit = unitName,
+        mutation = mutation,
+        at = os.clock(),
+    }
+
     if not gate.enabled or gate.pending then
         return
     end
@@ -776,14 +886,28 @@ noteReveal = function(unitName, mutation)
         return
     end
 
-    if mutation and not EVOLUTION_MUTATION_SET[mutation] then
+    if mutation then
+        if not EVOLUTION_MUTATION_SET[mutation] then
+            return
+        end
+    elseif not gate.acceptNoMutation then
+        -- Never silent about this: an evolution base whose mutation could not be
+        -- read is the one case where the filter would look dead for no reason.
+        if not gate.noMutationWarned[unitName] then
+            gate.noMutationWarned[unitName] = true
+            pushLog("no mutation read on " .. unitName .. " - hit Scan on the Auto Buy tab")
+        end
+
         return
     end
 
     gate.pending = {
         unit = unitName,
         mutation = mutation,
+        model = model,
         at = os.clock(),
+        attempts = 0,
+        lastAttempt = -1,
     }
 end
 
@@ -797,34 +921,70 @@ gateCheck = function(generation)
     while gate.pending and rollState.running and rollState.generation == generation do
         local boughtAt = gate.purchasedAt[pending.unit]
 
-        -- Server-side auto buy can land before the display is tagged.
+        -- A purchase can land a moment before the display is tagged.
         if boughtAt and boughtAt >= pending.at - 2.5 then
             gate.pending = nil
             rollState.lastError = nil
+            buyState.bought = buyState.bought + 1
+            pushLog(string.format(
+                "bought %s%s",
+                pending.unit,
+                pending.mutation and (" (" .. pending.mutation .. ")") or ""
+            ))
             refreshStatus()
+            refreshBuyStatus()
             return
         end
 
-        if os.clock() - pending.at >= gate.timeout then
+        local elapsed = os.clock() - pending.at
+
+        if elapsed >= gate.timeout then
             gate.pending = nil
+            rollState.lastError = nil
             pushLog(string.format(
-                "no purchase for %s%s in %.0fs - resuming",
+                "no buy for %s%s in %.0fs - resuming",
                 pending.unit,
                 pending.mutation and (" (" .. pending.mutation .. ")") or "",
                 gate.timeout
             ))
             refreshStatus()
+            refreshBuyStatus()
             return
         end
 
-        rollState.lastError = string.format(
-            "holding for %s%s (%.1fs)",
-            pending.unit,
-            pending.mutation and (" " .. pending.mutation) or "",
-            os.clock() - pending.at
-        )
+        if gate.localBuy then
+            local model = pending.model
+
+            if not model or not model.Parent then
+                -- Rolled over before the buy landed, or the server collected it.
+                gate.pending = nil
+                rollState.lastError = nil
+                pushLog("display for " .. pending.unit .. " left the stand before the buy landed")
+                refreshStatus()
+                return
+            end
+
+            if os.clock() - pending.lastAttempt >= gate.retryEvery then
+                local prompt = buyPromptOf(model)
+
+                if not prompt then
+                    gate.pending = nil
+                    rollState.lastError = nil
+                    pushLog("no ProximityPrompt on the " .. pending.unit .. " display - cannot buy")
+                    refreshStatus()
+                    return
+                end
+
+                pending.lastAttempt = os.clock()
+                pending.attempts = pending.attempts + 1
+                gate.promptsFired = gate.promptsFired + 1
+                triggerPrompt(prompt)
+            end
+        end
+
+        rollState.lastError = nil
         refreshStatus()
-        task.wait(0.15)
+        task.wait(0.12)
     end
 end
 
@@ -836,7 +996,7 @@ end
 -- Buy filter
 ----------------------------------------------------------------------
 
-local function refreshBuyStatus()
+refreshBuyStatus = function()
     if not buyStatusParagraph then
         return
     end
@@ -866,17 +1026,128 @@ local function refreshBuyStatus()
         end
     end
 
+    local lastReveal = gate.lastReveal
+    local revealText = "nothing yet"
+
+    if lastReveal then
+        revealText = string.format(
+            "%s%s - mutation %s",
+            lastReveal.unit,
+            lastReveal.mutation and (" (" .. lastReveal.mutation .. ")") or "",
+            lastReveal.mutation and "read" or "NOT FOUND"
+        )
+    end
+
     buyStatusParagraph:Set({
         Title = "Filter state",
         Content = string.format(
-            "evolution units: %d\nwanted mutations: %s\ngamepass Auto Buy+: %s\npushed: %s\nserver says: %s",
+            "evolution units: %d\nwanted mutations: %s\n\nlocal buy via stand prompt: %s\nbought: %d   prompts fired: %d\ngate hold: %s\nlast reveal: %s\n\ngamepass Auto Buy+: %s\nserver filter pushed: %s\nserver says: %s",
             #EVOLUTION_ORDER,
             mutationText,
-            owned and "owned" or "not owned",
+            gate.localBuy and "on" or "off",
+            buyState.bought,
+            gate.promptsFired,
+            gate.pending and ("holding for " .. gate.pending.unit) or "idle",
+            revealText,
+            owned and "owned" or "not owned (server filter is inert)",
             buyState.applied and string.format("%s (%d units x %d mutations)", os.date("%H:%M:%S"), #EVOLUTION_ORDER, #ALL_MUTATIONS) or "no",
             serverText
         ),
     })
+end
+
+----------------------------------------------------------------------
+-- Stand probes
+----------------------------------------------------------------------
+
+-- Fires the display's own prompt and nothing else. If this buys the unit, the
+-- purchase path is proven and only mutation detection is left in question.
+local function buyStandNow()
+    local base = getOwnBase()
+    local station = base and base:FindFirstChild("RollStation")
+
+    if not station then
+        pushLog("buy now: no RollStation on your base")
+        return
+    end
+
+    local display = nil
+
+    for _, tagged in ipairs(CollectionService:GetTagged(REVEAL_TAG)) do
+        if tagged:IsDescendantOf(station) then
+            display = tagged
+            break
+        end
+    end
+
+    if not display then
+        pushLog("buy now: nothing on the stand - roll once first")
+        return
+    end
+
+    local prompt = buyPromptOf(display)
+
+    if not prompt then
+        pushLog("buy now: the display carries no ProximityPrompt")
+        return
+    end
+
+    local unitName = modelUnitName(display)
+    triggerPrompt(prompt)
+    pushLog(string.format("buy now: fired %s on %s", prompt.Name, unitName))
+    refreshBuyStatus()
+end
+
+-- Dumps everything the reveal actually carries, so a filter that never matches
+-- can be read off the panel instead of guessed at.
+local function scanStand()
+    local base = getOwnBase()
+    local station = base and base:FindFirstChild("RollStation")
+
+    if not station then
+        pushLog("scan: no RollStation on your base")
+        return
+    end
+
+    local found = 0
+
+    for _, tagged in ipairs(CollectionService:GetTagged(REVEAL_TAG)) do
+        if tagged:IsDescendantOf(station) then
+            found = found + 1
+
+            local unitName, nameSource = modelUnitName(tagged)
+            local mutation, mutationSource = modelMutation(tagged)
+            local prompt = buyPromptOf(tagged)
+            local attributes = {}
+
+            for key, value in pairs(tagged:GetAttributes()) do
+                attributes[#attributes + 1] = key .. "=" .. tostring(value)
+            end
+
+            table.sort(attributes)
+
+            pushLog(string.format(
+                "scan %d: %s [%s] rarity=%s mutation=%s [%s] prompt=%s",
+                found,
+                unitName,
+                nameSource,
+                tostring(tagged:GetAttribute("Rarity")),
+                tostring(mutation),
+                mutationSource,
+                prompt and prompt.Name or "none"
+            ))
+
+            if #attributes > 0 then
+                pushLog("  attrs: " .. table.concat(attributes, ", "))
+            end
+        end
+    end
+
+    if found == 0 then
+        pushLog("scan: nothing on the stand - roll once and scan again")
+    end
+
+    refreshBuyStatus()
 end
 
 -- AutoRollController's advanced rules are toggled by AutoRollAdvancedToggleEvent
@@ -1004,6 +1275,11 @@ local function applyEvolutionFilters()
         pushLog("apply failed - AutoRollUnitBuyEvent / AutoRollUnitMutationEvent missing")
         refreshBuyStatus()
         return false
+    end
+
+    -- Say it plainly instead of pushing rules into a server that will drop them.
+    if LocalPlayer:GetAttribute("OwnsAutoBuyGamepass") ~= true then
+        pushLog("Auto Buy+ not owned - server filter will be ignored; the stand prompt path still buys")
     end
 
     local mutations = enabledMutations()
@@ -2287,6 +2563,15 @@ RollTab:CreateToggle({
     end,
 })
 
+RollTab:CreateToggle({
+    Name = "Buy through the stand's own prompt (no gamepass)",
+    CurrentValue = true,
+    Flag = "gateLocalBuy",
+    Callback = function(enabled)
+        gate.localBuy = enabled
+    end,
+})
+
 RollTab:CreateSlider({
     Name = "Give up after",
     Range = { 3, 30 },
@@ -2381,13 +2666,46 @@ BuyTab:CreateParagraph({
     ),
 })
 
+-- The purchase path that does not need the gamepass. Every reveal model on the
+-- stand carries its own ProximityPrompt - that is the game's own "buy this unit"
+-- action, the one the tutorial labels Buy <unit>. Firing it is a normal purchase.
+BuyTab:CreateParagraph({
+    Title = "How the buying works",
+    Content = "Auto Buy+ is a gamepass; without it the game's own filter rows do nothing and the server stores no rules.\n\nThe hub does not use them. When a reveal on the stand matches the filter it fires that display's own ProximityPrompt, which is the same purchase a manual buy makes. Roll is held until the unit lands in UnitInventoryProxies, then it resumes.\n\nNo gamepass needed for this path.",
+})
+
 buyStatusParagraph = BuyTab:CreateParagraph({
     Title = "Filter state",
     Content = "not applied",
 })
 
+BuyTab:CreateToggle({
+    Name = "Auto buy filtered pulls (buy them instead of rolling past)",
+    CurrentValue = true,
+    Flag = "autoBuyFiltered",
+    Callback = function(enabled)
+        gate.enabled = enabled
+
+        if not enabled then
+            gate.pending = nil
+        end
+
+        refreshBuyStatus()
+    end,
+})
+
+BuyTab:CreateToggle({
+    Name = "Buy through the stand's own prompt (no gamepass)",
+    CurrentValue = true,
+    Flag = "autoBuyPrompt",
+    Callback = function(enabled)
+        gate.localBuy = enabled
+        refreshBuyStatus()
+    end,
+})
+
 BuyTab:CreateButton({
-    Name = "Apply filter (evolution units + Genius/Seraph/Honored)",
+    Name = "Apply server-side filter (needs Auto Buy+ pass)",
     Callback = function()
         task.spawn(applyEvolutionFilters)
     end,
@@ -2429,6 +2747,22 @@ BuyTab:CreateButton({
     end,
 })
 
+BuyTab:CreateSection("Stand probes")
+
+BuyTab:CreateButton({
+    Name = "Scan the display on the stand (dump unit, mutation, prompt)",
+    Callback = function()
+        task.spawn(scanStand)
+    end,
+})
+
+BuyTab:CreateButton({
+    Name = "Buy the display on the stand right now (no filter)",
+    Callback = function()
+        task.spawn(buyStandNow)
+    end,
+})
+
 BuyTab:CreateSection("Mutations to accept")
 
 BuyTab:CreateToggle({
@@ -2464,6 +2798,16 @@ BuyTab:CreateToggle({
 BuyTab:CreateButton({
     Name = "Refresh filter state",
     Callback = refreshBuyStatus,
+})
+
+BuyTab:CreateToggle({
+    Name = "Accept a match even if the mutation cannot be read",
+    CurrentValue = false,
+    Flag = "gateNoMutation",
+    Callback = function(enabled)
+        gate.acceptNoMutation = enabled
+        refreshBuyStatus()
+    end,
 })
 
 BuyTab:CreateSection("Auto merge")
