@@ -48,11 +48,22 @@ Developer tools in the same folder: `remote_probe.lua` (logs remote calls), `col
 
 ### Defeat Anime RNG
 
-See [`Defeat Anime RNG/`](Defeat%20Anime%20RNG/) — PlaceId 92606991708989, UniverseId 10552240401. Current tool is a remote logger: every RemoteEvent / RemoteFunction the client fires or receives is listed with its full path and arguments, so the game's command surface can be mapped before anything is automated.
+See [`Defeat Anime RNG/`](Defeat%20Anime%20RNG/) — PlaceId 92606991708989, UniverseId 10552240401. Two tools in one window:
+
+**Auto Roll** — rolls the stand on a timer and tracks what comes out.
+
+- Rolls through the stand's own `ProximityPrompt` via `fireproximityprompt`. The client never fires a roll remote, which is why RemoteSpy shows nothing when you roll by hand: `ProximityPrompt.Triggered` is handled by the server.
+- `ConfirmedRollRequestEvent` is the fallback (that is the "Roll Anyway" button on the mythic warning popup).
+- Trigger method dropdown: Auto (prompt, then fallback), Prompt only, Confirmed event only.
+- Seconds between rolls, stop after N rolls, roll once, go to roller.
+- Pause on uncollected Mythic+ on the stand (same CollectionService check the game's own warning popup uses), and a toggle to force the prompt enabled so the popup never gates the loop.
+- Results are read from the `FloatingRollDisplay` tagged model the server spawns: unit name plus its `Rarity` attribute, live counts per rarity, best pull, last pulls list, print to console.
+
+**Remotes** — every RemoteEvent / RemoteFunction the client touches, full path and arguments.
 
 - `<--` outbound, `FireServer` / `InvokeServer`
 - `->` inbound, `OnClientEvent`
-- LocalPlayer remotes are skipped by default (toggle turns them back on)
+- LocalPlayer remotes are skipped
 - **Print log to console** dumps every captured line for copy-paste
 
 Direct loadstring (no router):
