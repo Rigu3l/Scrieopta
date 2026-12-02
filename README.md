@@ -46,6 +46,21 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/sidneyy1/Scrieopta/ma
 
 Developer tools in the same folder: `remote_probe.lua` (logs remote calls), `collect_replay.lua` and `collect_sweep.lua` (Collect Egg id tests), `walk_loop.lua` (standalone waypoint walker).
 
+### Defeat Anime RNG
+
+See [`Defeat Anime RNG/`](Defeat%20Anime%20RNG/) — PlaceId 92606991708989, UniverseId 10552240401. Current tool is a remote logger: every RemoteEvent / RemoteFunction the client fires or receives is listed with its full path and arguments, so the game's command surface can be mapped before anything is automated.
+
+- `<--` outbound, `FireServer` / `InvokeServer`
+- `->` inbound, `OnClientEvent`
+- LocalPlayer remotes are skipped by default (toggle turns them back on)
+- **Print log to console** dumps every captured line for copy-paste
+
+Direct loadstring (no router):
+
+```lua
+loadstring(game:HttpGet("https://raw.githubusercontent.com/sidneyy1/Scrieopta/main/Defeat%20Anime%20RNG/main.lua"))()
+```
+
 ## RemoteSpy (any game)
 
 `RemoteSpy.lua` at the repo root — hooks every RemoteEvent / RemoteFunction and streams the calls live to the RemoteSpy Receiver site (Supabase). Works in any game, not just the ones above.
