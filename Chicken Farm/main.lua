@@ -1,14 +1,20 @@
 -- Chicken Farm — main hub (Rayfield UI)
 -- Game: Chicken Farm (Skandi Studios), PlaceId 137233438285284
 --
--- Every command goes through ReplicatedStorage.Paper.Remotes.__remotefunction:
+-- Commands go through ReplicatedStorage.Paper.Remotes. Two channels:
+--   __remotefunction:InvokeServer(...)      __remoteevent:FireServer(...)
 --   InvokeServer("Deposit Eggs")            auto deposit loop
 --   InvokeServer("Collect Cash")            auto collect loop
 --   InvokeServer("Merge Chickens")          auto merge loop
 --   InvokeServer("Buy Chickens", amount)    auto buy loop, amount 1/5/25/100/1000
 --   InvokeServer("Upgrade Process Level")   Upgrade Once + Smart Sell Speed
 --   InvokeServer("Upgrade Process Level x10") Smart Sell Speed, rebirth >= 1
--- Eggs are collected by walking the waypoint loop (real touch collection).
+--   FireServer("Collect Egg", id)           Auto Collect Eggs
+--
+-- Eggs are client-side clones under workspace.Eggs, named by their id. Their
+-- own Touched handler fires FireServer("Collect Egg", egg.Name) and destroys
+-- the local egg, so both calls are made here: the fire and the local destroy.
+-- That is why collection works at range - no walking, no touch needed.
 --
 -- Smart Sell Speed reads the plot board the game already updates, no require:
 --   workspace.Plots[LocalPlayer.Name].Processing.Main.UI.PerSec.Text  speed
@@ -123,6 +129,42 @@ local function resolveRemote()
         return remote
     end
     return nil
+end
+
+local function resolveEvent()
+    local paper = ReplicatedStorage:FindFirstChild("Paper")
+    local remotes = paper and paper:FindFirstChild("Remotes")
+    local remote = remotes and remotes:FindFirstChild("__remoteevent")
+
+    if remote and remote:IsA("RemoteEvent") then
+        return remote
+    end
+    return nil
+end
+
+-- "Collect Egg" travels on __remoteevent, every other command on
+-- __remotefunction. Firing an event through the function remote (or the other
+-- way round) is silently ignored by the server, so the two stay separate.
+local function fireCommand(...)
+    local label = tostring(select(1, ...))
+    local remote = resolveEvent()
+
+    if not remote then
+        warnOnce("missing-event", "ReplicatedStorage.Paper.Remotes.__remoteevent not found; retrying")
+        return false
+    end
+
+    local params = table.pack(...)
+    local fired, err = pcall(function()
+        remote:FireServer(table.unpack(params, 1, params.n))
+    end)
+
+    if not fired then
+        warnOnce("fire-" .. label, label .. " failed: " .. tostring(err))
+        return false
+    end
+
+    return true
 end
 
 local function invokeCommand(...)
@@ -331,6 +373,154 @@ local function buildHitbox()
     weld.Parent = part
 
     hitboxPart = part
+end
+
+-- Egg collection ------------------------------------------------------------
+-- The game clones each dropped egg into workspace.Eggs on the client, named by
+-- its id, and decorates it with a Touched handler that does two things:
+--   Network.FireServer("Collect Egg", egg.Name)
+--   egg:Destroy()
+-- So collection is a client-side decision the server accepts by id. Doing both
+-- calls here collects any egg in range without walking anywhere.
+--
+-- Range is a filter, not a requirement: the server owns the final say on which
+-- ids it honours. A rejected id costs one fire and the egg stays where it is.
+
+local EGG_TICK = 0.1
+
+local eggState = {
+    running = false,
+    radius = 120,   -- 0 = no distance filter
+    rate = 10,      -- collects per second, capped
+    collected = 0,
+    lastScan = 0,
+}
+
+local eggThread = nil
+local eggStatus = nil
+
+local function updateEggStatus(note)
+    if not eggStatus then
+        return
+    end
+
+    eggStatus:Set({
+        Title = "Egg collection",
+        Content = string.format(
+            "collected this session: %d\nin range: %d\nradius: %s\nrate: %d /s\n%s",
+            eggState.collected,
+            eggState.lastScan,
+            eggState.radius == 0 and "anywhere" or (eggState.radius .. " studs"),
+            eggState.rate,
+            note or (eggState.running and "running" or "idle")
+        ),
+    })
+end
+
+-- Returns the egg's world position, or nil when the model has no part to read.
+local function eggPosition(egg)
+    local primary = egg.PrimaryPart
+
+    if not primary then
+        for _, child in ipairs(egg:GetDescendants()) do
+            if child:IsA("BasePart") and child.Name == "Hitbox" then
+                primary = child
+                break
+            end
+        end
+    end
+
+    if not primary then
+        return nil
+    end
+
+    return primary.Position
+end
+
+local function collectEggs()
+    local folder = workspace:FindFirstChild("Eggs")
+    if not folder then
+        eggState.lastScan = 0
+        updateEggStatus("waiting for workspace.Eggs")
+        return
+    end
+
+    local _, root = getHumanoid()
+
+    -- Budget per tick keeps the fire rate under the slider regardless of how
+    -- many eggs are sitting on the plot.
+    local budget = math.max(1, math.floor(eggState.rate * EGG_TICK))
+    local inRange = 0
+    local collected = 0
+
+    local eggs = folder:GetChildren()
+
+    for _, egg in ipairs(eggs) do
+        if not eggState.running then
+            break
+        end
+
+        local position = eggPosition(egg)
+
+        if position then
+            local within = eggState.radius == 0
+                or not root
+                or (position - root.Position).Magnitude <= eggState.radius
+
+            if within then
+                inRange = inRange + 1
+
+                if collected < budget then
+                    if fireCommand("Collect Egg", egg.Name) then
+                        -- Same pair the game's own handler performs: fire, then
+                        -- remove the local clone so it is not collected twice.
+                        pcall(function()
+                            egg:Destroy()
+                        end)
+
+                        collected = collected + 1
+                        eggState.collected = eggState.collected + 1
+                    end
+                end
+            end
+        end
+    end
+
+    eggState.lastScan = inRange
+
+    if collected > 0 then
+        updateEggStatus(string.format("collected %d this tick", collected))
+    else
+        updateEggStatus()
+    end
+end
+
+local function startEggs()
+    if eggThread then
+        return
+    end
+
+    eggThread = task.spawn(function()
+        while eggState.running do
+            local done, err = pcall(collectEggs)
+            if not done then
+                warnOnce("egg-tick", "egg collect failed: " .. tostring(err))
+            end
+            task.wait(EGG_TICK)
+        end
+        eggThread = nil
+    end)
+end
+
+local function stopEggs()
+    eggState.running = false
+
+    if eggThread then
+        pcall(task.cancel, eggThread)
+        eggThread = nil
+    end
+
+    updateEggStatus("idle")
 end
 
 -- Sell pipeline -------------------------------------------------------------
@@ -843,6 +1033,83 @@ MainTab:CreateButton({
     end,
 })
 
+MainTab:CreateSection("Eggs")
+
+eggStatus = MainTab:CreateParagraph({
+    Title = "Egg collection",
+    Content = "idle",
+})
+
+MainTab:CreateToggle({
+    Name = "Auto Collect Eggs",
+    CurrentValue = false,
+    Flag = "eggAuto",
+    Callback = function(enabled)
+        eggState.running = enabled
+
+        if enabled then
+            startEggs()
+        else
+            stopEggs()
+        end
+
+        Rayfield:Notify({
+            Title = "Auto Collect Eggs",
+            Content = enabled
+                and (eggState.radius == 0
+                    and "collecting every egg on the plot"
+                    or string.format("collecting within %d studs", eggState.radius))
+                or "stopped",
+            Duration = 2,
+            Image = 4483362458,
+        })
+    end,
+})
+
+MainTab:CreateSlider({
+    Name = "Collect radius",
+    Range = { 0, 500 },
+    Increment = 10,
+    Suffix = "studs (0 = anywhere)",
+    CurrentValue = eggState.radius,
+    Flag = "eggRadius",
+    Callback = function(value)
+        eggState.radius = math.floor(value)
+        updateEggStatus()
+    end,
+})
+
+MainTab:CreateSlider({
+    Name = "Collect rate",
+    Range = { 1, 30 },
+    Increment = 1,
+    Suffix = "eggs / second",
+    CurrentValue = eggState.rate,
+    Flag = "eggRate",
+    Callback = function(value)
+        eggState.rate = math.floor(value)
+        updateEggStatus()
+    end,
+})
+
+MainTab:CreateButton({
+    Name = "Collect Once",
+    Callback = function()
+        local done, err = pcall(collectEggs)
+        if not done then
+            warn("[chicken-farm-main] collect failed: " .. tostring(err))
+        end
+    end,
+})
+
+MainTab:CreateButton({
+    Name = "Reset egg count",
+    Callback = function()
+        eggState.collected = 0
+        updateEggStatus()
+    end,
+})
+
 MainTab:CreateSection("Walk")
 
 walkStatus = MainTab:CreateParagraph({
@@ -936,6 +1203,7 @@ MainTab:CreateSection("Session")
 
 local function teardown()
     stopWalking()
+    stopEggs()
     stopSmart()
     removeHitbox()
 
