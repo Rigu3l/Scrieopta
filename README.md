@@ -61,6 +61,14 @@ See [`Defeat Anime RNG/`](Defeat%20Anime%20RNG/) — PlaceId 92606991708989, Uni
 - Pause on uncollected Mythic+ on the stand (same CollectionService check the game's own warning popup uses), and a toggle to force the prompt enabled so the popup never gates the loop.
 - Results are read from the `FloatingRollDisplay` tagged model the server spawns: unit name plus its `Rarity` attribute, live counts per rarity, best pull, last pulls list, print to console.
 
+**Auto Buy / Merge** — evolution-only purchase filter plus fuse.
+
+- Filter covers the 18 rollable evolution bases: David, Genos, Baek, Saitama, Johnny (Act 1), Jotaro, Isagi, Jinwoo, Gojo, Goku, Ichigo, Tanjiro, Asta, Luffy, Reze, Maturo, Sasuke, Griffith.
+- Accepted mutations: Genius, Seraph, Honored (each is +200% damage and a 3x price multiplier in `MutationDatabase`).
+- Apply pushes `AutoRollUnitBuyEvent(unit, true)` and `AutoRollUnitMutationEvent(unit, mutation, true)` for every pair, then `AutoBuyToggleEvent(true)`. That is the same server-side filter the game's own Auto Buy+ popup writes - the server decides what to buy, so nothing is spoofed and no purchase remote is invented.
+- Requires the Auto Buy+ gamepass; the panel reads `OwnsAutoBuyGamepass` and says so.
+- Auto Merge / Star Up: `FuseRequestFunction:InvokeServer(unitId, 1, false, "Max")` to fuse every available copy, then `"LimitBreak"` with a stored copy id to push past the star cap. Evolution-units-only and skip-locked toggles, merge-once button, timestamped log.
+
 **Remotes** — every RemoteEvent / RemoteFunction the client touches, full path and arguments.
 
 - `<--` outbound, `FireServer` / `InvokeServer`

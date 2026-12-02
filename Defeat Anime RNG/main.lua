@@ -1,8 +1,10 @@
 -- Defeat Anime RNG - hub (Rayfield UI)
 -- Game: Defeat Anime RNG (PlaceId 92606991708989, UniverseId 10552240401)
 --
--- Tab 1  Auto Roll   : fires the roll stand's ProximityPrompt on a timer, tracks results
--- Tab 2  Remotes     : live RemoteEvent / RemoteFunction logger (outbound + inbound)
+-- Tab 1  Auto Roll       : fires the roll stand's ProximityPrompt on a timer, tracks results
+-- Tab 2  Auto Buy / Merge: server-side buy filter for evolution units x Genius/Seraph/Honored,
+--                          plus fuse / star up over owned copies
+-- Tab 3  Remotes         : live RemoteEvent / RemoteFunction logger (outbound + inbound)
 --
 -- Why the roll never showed up in RemoteSpy: the client does not fire a remote to
 -- roll. The roll stand is a ProximityPrompt on the player's own base; the SERVER
@@ -100,6 +102,72 @@ do
             UnitDatabase = result
         end
     end
+end
+
+----------------------------------------------------------------------
+-- Evolution bases
+----------------------------------------------------------------------
+--
+-- Every key of ReplicatedStorage.Databases.EvolutionDatabase is a unit that can
+-- evolve. Three kinds of key are not rollable:
+--   Crusher Parts   flagged NoBaseUnit (it is an item bundle, not a unit)
+--   the results     Johnny (Act 2/3), Ichigo (Hollow/Mugen), Naruto (SageMode),
+--                   Sasuke (Ts) - reachable only by evolving
+--   Kaneki          Unobtainable in UnitDatabase
+--
+-- The list below is the intersection: evolution keys that are in UnitDatabase
+-- and not marked Unobtainable. Rarity and Price are read from UnitDatabase.
+
+local EVOLUTION_UNITS = {
+    ["David"] = { rarity = "Secret", price = 270000000 },
+    ["Genos"] = { rarity = "Legendary", price = 150000 },
+    ["Baek"] = { rarity = "Legendary", price = 230000 },
+    ["Saitama"] = { rarity = "Secret", price = 270000000 },
+    ["Johnny (Act 1)"] = { rarity = "Uncommon", price = 118 },
+    ["Jotaro"] = { rarity = "Rare", price = 1100 },
+    ["Isagi"] = { rarity = "Legendary", price = 150000 },
+    ["Jinwoo"] = { rarity = "Secret", price = 165000000 },
+    ["Gojo"] = { rarity = "Legendary", price = 160000 },
+    ["Goku"] = { rarity = "Common", price = 14 },
+    ["Ichigo"] = { rarity = "Common", price = 13 },
+    ["Tanjiro"] = { rarity = "Epic", price = 11500 },
+    ["Asta"] = { rarity = "Epic", price = 10000 },
+    ["Luffy"] = { rarity = "Secret", price = 192000000 },
+    ["Reze"] = { rarity = "Secret", price = 210000000 },
+    ["Maturo"] = { rarity = "Epic", price = 14000 },
+    ["Sasuke"] = { rarity = "Epic", price = 12500 },
+    ["Griffith"] = { rarity = "Secret", price = 270000000 },
+}
+
+-- The three evolution-grade mutations. MutationDatabase gives each 200% damage
+-- and a PriceMultiplier of 3, which is what the buy check cares about.
+local EVOLUTION_MUTATIONS = { "Genius", "Seraph", "Honored" }
+
+local EVOLUTION_MUTATION_SET = {}
+
+for _, name in ipairs(EVOLUTION_MUTATIONS) do
+    EVOLUTION_MUTATION_SET[name] = true
+end
+
+local EVOLUTION_ORDER = {}
+
+for name in pairs(EVOLUTION_UNITS) do
+    EVOLUTION_ORDER[#EVOLUTION_ORDER + 1] = name
+end
+
+table.sort(EVOLUTION_ORDER, function(a, b)
+    local rankA = rankOf(EVOLUTION_UNITS[a].rarity)
+    local rankB = rankOf(EVOLUTION_UNITS[b].rarity)
+
+    if rankA ~= rankB then
+        return rankA < rankB
+    end
+
+    return a < b
+end)
+
+local function isEvolutionUnit(name)
+    return EVOLUTION_UNITS[name] ~= nil
 end
 
 ----------------------------------------------------------------------
@@ -514,7 +582,423 @@ task.spawn(function()
 end)
 
 ----------------------------------------------------------------------
--- Remote logger (tab 2)
+-- Auto buy filter + auto merge
+----------------------------------------------------------------------
+
+local buyUnitEvent = nil
+local buyMutationEvent = nil
+local autoBuyToggle = nil
+local fuseRequest = nil
+local adaptersResolved = false
+
+local function resolveAdapters()
+    if adaptersResolved then
+        return fuseRequest ~= nil and buyUnitEvent ~= nil
+    end
+
+    local folder = ReplicatedStorage:FindFirstChild("RemoteEvents")
+    if not folder then
+        return false
+    end
+
+    buyUnitEvent = folder:FindFirstChild("AutoRollUnitBuyEvent")
+    buyMutationEvent = folder:FindFirstChild("AutoRollUnitMutationEvent")
+    autoBuyToggle = folder:FindFirstChild("AutoBuyToggleEvent")
+    fuseRequest = folder:FindFirstChild("FuseRequestFunction")
+
+    adaptersResolved = fuseRequest ~= nil and buyUnitEvent ~= nil
+
+    return adaptersResolved
+end
+
+local buyState = {
+    evolutionOnly = true,
+    requireGenius = true,
+    requireSeraph = true,
+    requireHonored = true,
+    applied = false,
+    lastApply = 0,
+    autoMerge = false,
+    mergeInterval = 3,
+    fuseMax = true,
+    limitBreak = true,
+    skipLocked = true,
+    generation = 0,
+    merges = 0,
+    limitBreaks = 0,
+    bought = 0,
+    log = {},
+}
+
+local MAX_MERGE_LOG = 14
+
+local buyStatusParagraph = nil
+local mergeParagraph = nil
+
+local function pushLog(line)
+    buyState.log[#buyState.log + 1] = string.format("[%s] %s", os.date("%H:%M:%S"), line)
+
+    while #buyState.log > MAX_MERGE_LOG do
+        table.remove(buyState.log, 1)
+    end
+
+    if mergeParagraph then
+        local lines = {}
+
+        for index = #buyState.log, math.max(1, #buyState.log - MAX_MERGE_LOG + 1), -1 do
+            lines[#lines + 1] = buyState.log[index]
+        end
+
+        mergeParagraph:Set({
+            Title = "Merge log",
+            Content = table.concat(lines, "\n"),
+        })
+    end
+end
+
+local function enabledMutations()
+    local list = {}
+
+    if buyState.requireGenius then
+        list[#list + 1] = "Genius"
+    end
+    if buyState.requireSeraph then
+        list[#list + 1] = "Seraph"
+    end
+    if buyState.requireHonored then
+        list[#list + 1] = "Honored"
+    end
+
+    return list
+end
+
+local function refreshBuyStatus()
+    if not buyStatusParagraph then
+        return
+    end
+
+    local owned = LocalPlayer:GetAttribute("OwnsAutoBuyGamepass") == true
+    local mutations = enabledMutations()
+    local mutationText = #mutations > 0 and table.concat(mutations, ", ") or "none"
+
+    buyStatusParagraph:Set({
+        Title = "Filter state",
+        Content = string.format(
+            "evolution units: %d\nmutations: %s\ngamepass Auto Buy+: %s\nfilters pushed: %s",
+            #EVOLUTION_ORDER,
+            mutationText,
+            owned and "owned" or "not owned",
+            buyState.applied and string.format("%s (%d units x %d mutations)", os.date("%H:%M:%S"), #EVOLUTION_ORDER, #mutations) or "no"
+        ),
+    })
+end
+
+-- Update semantics, read off AutoRollController:
+--   AutoRollUnitBuyEvent:FireServer(unitName, enabled)
+--   AutoRollUnitMutationEvent:FireServer(unitName, mutationName, enabled)
+--   AutoBuyToggleEvent:FireServer(true)  -- the Auto Buy+ variant
+-- enabled is the truthy value; the controller passes false when turning a
+-- mutation filter off, so true means "buy me this one".
+local function applyEvolutionFilters()
+    if not resolveAdapters() then
+        pushLog("apply failed - remotes not resolved yet")
+        refreshBuyStatus()
+        return false
+    end
+
+    local mutations = enabledMutations()
+
+    if #mutations == 0 then
+        pushLog("apply skipped - no mutations selected")
+        refreshBuyStatus()
+        return false
+    end
+
+    local fired = 0
+
+    for name in pairs(EVOLUTION_UNITS) do
+        if buyUnitEvent then
+            pcall(function()
+                buyUnitEvent:FireServer(name, true)
+            end)
+        end
+
+        for _, mutation in ipairs(mutations) do
+            if buyMutationEvent then
+                pcall(function()
+                    buyMutationEvent:FireServer(name, mutation, true)
+                end)
+                fired = fired + 1
+            end
+        end
+
+        -- Two remotes per unit; 0.05 keeps ~40 calls off a single frame.
+        task.wait(0.05)
+    end
+
+    if autoBuyToggle then
+        pcall(function()
+            autoBuyToggle:FireServer(true)
+        end)
+    end
+
+    buyState.applied = true
+    buyState.lastApply = os.clock()
+    pushLog(string.format("pushed %d mutation filters across %d units", fired, #EVOLUTION_ORDER))
+    refreshBuyStatus()
+
+    return true
+end
+
+local function clearEvolutionFilters()
+    if not resolveAdapters() then
+        pushLog("clear failed - remotes not resolved yet")
+        return false
+    end
+
+    for name in pairs(EVOLUTION_UNITS) do
+        pcall(function()
+            buyUnitEvent:FireServer(name, false)
+        end)
+
+        for _, mutation in ipairs(EVOLUTION_MUTATIONS) do
+            if buyMutationEvent then
+                pcall(function()
+                    buyMutationEvent:FireServer(name, mutation, false)
+                end)
+            end
+        end
+
+        task.wait(0.05)
+    end
+
+    buyState.applied = false
+    pushLog("cleared buy filters for the evolution set")
+    refreshBuyStatus()
+
+    return true
+end
+
+local function getProxyFolder()
+    return ReplicatedStorage:FindFirstChild("UnitInventoryProxies")
+end
+
+local function getOwnedUnits()
+    local folder = getProxyFolder()
+    local units = {}
+
+    if not folder then
+        return units
+    end
+
+    for _, child in ipairs(folder:GetChildren()) do
+        if child:IsA("Tool") then
+            units[#units + 1] = child
+        end
+    end
+
+    return units
+end
+
+-- FuseRequestFunction return shape, from FusionUIController line 799:
+--   success, newStars, copiesUsed, unitId
+-- The first argument is UnitInventory.remoteArg(), which unwraps a Tool to its
+-- UnitId string. Proxies are client-side Tools, so the id is what the server
+-- will accept.
+local function unitArg(tool)
+    if type(tool) ~= "Instance" then
+        return nil
+    end
+
+    local unitId = tool:GetAttribute("UnitId")
+
+    if type(unitId) == "string" then
+        return unitId
+    end
+
+    return nil
+end
+
+local function runFuse(tool)
+    if not resolveAdapters() then
+        return false
+    end
+
+    local unitId = unitArg(tool)
+
+    if not unitId then
+        return false
+    end
+
+    local called, success, stars = pcall(function()
+        if buyState.fuseMax then
+            return fuseRequest:InvokeServer(unitId, 1, false, "Max")
+        end
+
+        return fuseRequest:InvokeServer(unitId, 1, true)
+    end)
+
+    if called and success then
+        buyState.merges = buyState.merges + 1
+        pushLog(string.format("fused %s -> %s star", tool.Name, tostring(stars)))
+        return true
+    end
+
+    return false
+end
+
+-- Limit break spends one stored copy to push the star cap. Info first, so a
+-- unit with a single copy is never touched.
+local function runLimitBreak(tool)
+    if not resolveAdapters() then
+        return false
+    end
+
+    local unitId = unitArg(tool)
+
+    if not unitId then
+        return false
+    end
+
+    local infoCalled, info = pcall(function()
+        return fuseRequest:InvokeServer(unitId, nil, nil, "Info")
+    end)
+
+    if not infoCalled or type(info) ~= "table" or not info.CanLimitBreak then
+        return false
+    end
+
+    local copies = info.Copies
+
+    if type(copies) ~= "table" or #copies < 2 then
+        return false
+    end
+
+    local copy = copies[1]
+    local copyId = type(copy) == "table" and copy.Id or nil
+
+    if not copyId then
+        return false
+    end
+
+    local called, success = pcall(function()
+        return fuseRequest:InvokeServer(unitId, copyId, nil, "LimitBreak")
+    end)
+
+    if called and success then
+        buyState.limitBreaks = buyState.limitBreaks + 1
+        pushLog(string.format("star up %s (limit break)", tool.Name))
+        return true
+    end
+
+    return false
+end
+
+local function mergePass()
+    for _, tool in ipairs(getOwnedUnits()) do
+        if not tool.Parent then
+            break
+        end
+
+        local allowed = not buyState.evolutionOnly or isEvolutionUnit(tool.Name)
+        local locked = buyState.skipLocked and tool:GetAttribute("Locked") == true
+
+        if allowed and not locked then
+            if runFuse(tool) then
+                task.wait(0.15)
+            end
+
+            if buyState.limitBreak and tool.Parent then
+                if runLimitBreak(tool) then
+                    task.wait(0.15)
+                end
+            end
+        end
+    end
+end
+
+local function mergeLoop(generation)
+    while buyState.autoMerge and buyState.generation == generation do
+        local called, err = pcall(mergePass)
+
+        if not called then
+            pushLog("merge pass errored: " .. tostring(err))
+        end
+
+        task.wait(buyState.mergeInterval)
+    end
+end
+
+local function startMerge()
+    if buyState.autoMerge then
+        return
+    end
+
+    buyState.autoMerge = true
+    buyState.generation = buyState.generation + 1
+    pushLog("auto merge on")
+    task.spawn(mergeLoop, buyState.generation)
+end
+
+local function stopMerge()
+    buyState.autoMerge = false
+    buyState.generation = buyState.generation + 1
+    pushLog("auto merge off")
+end
+
+-- A purchase shows up as a new proxy Tool in UnitInventoryProxies, carrying the
+-- Mutation attribute the server gave it.
+local proxyConnection = nil
+
+local function watchProxies()
+    local folder = getProxyFolder()
+
+    if not folder or proxyConnection then
+        return
+    end
+
+    proxyConnection = folder.ChildAdded:Connect(function(child)
+        task.defer(function()
+            if not child:IsA("Tool") or not child.Parent then
+                return
+            end
+
+            if not isEvolutionUnit(child.Name) then
+                return
+            end
+
+            local mutation = child:GetAttribute("Mutation")
+
+            if mutation and not EVOLUTION_MUTATION_SET[mutation] then
+                return
+            end
+
+            buyState.bought = buyState.bought + 1
+            pushLog(string.format(
+                "bought %s%s",
+                child.Name,
+                mutation and (" (" .. mutation .. ")") or ""
+            ))
+        end)
+    end)
+end
+
+task.spawn(function()
+    local deadline = os.clock() + 30
+
+    while os.clock() < deadline do
+        if resolveAdapters() then
+            break
+        end
+        task.wait(0.5)
+    end
+
+    watchProxies()
+    refreshBuyStatus()
+end)
+
+----------------------------------------------------------------------
+-- Remote logger (tab 3)
 ----------------------------------------------------------------------
 
 local MAX_LINES = 14
@@ -908,6 +1392,171 @@ RollTab:CreateButton({
     Callback = refreshSession,
 })
 
+local BuyTab = Window:CreateTab("Auto Buy / Merge", 6034689657)
+
+BuyTab:CreateSection("Evolution filter")
+
+BuyTab:CreateParagraph({
+    Title = "Evolution units",
+    Content = string.format(
+        "%d rollable bases from EvolutionDatabase:\n%s\n\nevolves further (not rollable): Johnny Act 2/3, Ichigo Hollow/Mugen, Naruto SageMode, Sasuke Ts, Kaneki\n\nrequired mutations: Genius, Seraph, Honored",
+        #EVOLUTION_ORDER,
+        table.concat(EVOLUTION_ORDER, ", ")
+    ),
+})
+
+buyStatusParagraph = BuyTab:CreateParagraph({
+    Title = "Filter state",
+    Content = "not applied",
+})
+
+BuyTab:CreateButton({
+    Name = "Apply filter (evolution units + Genius/Seraph/Honored)",
+    Callback = function()
+        task.spawn(applyEvolutionFilters)
+    end,
+})
+
+BuyTab:CreateButton({
+    Name = "Clear filter",
+    Callback = function()
+        task.spawn(clearEvolutionFilters)
+    end,
+})
+
+BuyTab:CreateSection("Mutations to accept")
+
+BuyTab:CreateToggle({
+    Name = "Genius",
+    CurrentValue = true,
+    Flag = "acceptGenius",
+    Callback = function(enabled)
+        buyState.requireGenius = enabled
+        refreshBuyStatus()
+    end,
+})
+
+BuyTab:CreateToggle({
+    Name = "Seraph",
+    CurrentValue = true,
+    Flag = "acceptSeraph",
+    Callback = function(enabled)
+        buyState.requireSeraph = enabled
+        refreshBuyStatus()
+    end,
+})
+
+BuyTab:CreateToggle({
+    Name = "Honored",
+    CurrentValue = true,
+    Flag = "acceptHonored",
+    Callback = function(enabled)
+        buyState.requireHonored = enabled
+        refreshBuyStatus()
+    end,
+})
+
+BuyTab:CreateButton({
+    Name = "Refresh filter state",
+    Callback = refreshBuyStatus,
+})
+
+BuyTab:CreateSection("Auto merge")
+
+BuyTab:CreateToggle({
+    Name = "Auto Merge / Star Up",
+    CurrentValue = false,
+    Flag = "autoMerge",
+    Callback = function(enabled)
+        if enabled then
+            startMerge()
+        else
+            stopMerge()
+        end
+    end,
+})
+
+BuyTab:CreateSlider({
+    Name = "Seconds between merge passes",
+    Range = { 1, 30 },
+    Increment = 1,
+    Suffix = "s",
+    CurrentValue = 3,
+    Flag = "mergeInterval",
+    Callback = function(value)
+        buyState.mergeInterval = value
+    end,
+})
+
+BuyTab:CreateToggle({
+    Name = "Evolution units only",
+    CurrentValue = true,
+    Flag = "mergeEvolutionOnly",
+    Callback = function(enabled)
+        buyState.evolutionOnly = enabled
+    end,
+})
+
+BuyTab:CreateToggle({
+    Name = "Fuse max (fuse every available copy)",
+    CurrentValue = true,
+    Flag = "fuseMax",
+    Callback = function(enabled)
+        buyState.fuseMax = enabled
+    end,
+})
+
+BuyTab:CreateToggle({
+    Name = "Star up past cap (limit break, spends a copy)",
+    CurrentValue = true,
+    Flag = "limitBreak",
+    Callback = function(enabled)
+        buyState.limitBreak = enabled
+    end,
+})
+
+BuyTab:CreateToggle({
+    Name = "Skip locked units",
+    CurrentValue = true,
+    Flag = "skipLocked",
+    Callback = function(enabled)
+        buyState.skipLocked = enabled
+    end,
+})
+
+BuyTab:CreateButton({
+    Name = "Merge once",
+    Callback = function()
+        task.spawn(function()
+            local called, err = pcall(mergePass)
+            if not called then
+                pushLog("merge failed: " .. tostring(err))
+            end
+        end)
+    end,
+})
+
+mergeParagraph = BuyTab:CreateParagraph({
+    Title = "Merge log",
+    Content = "idle",
+})
+
+BuyTab:CreateButton({
+    Name = "Print merge log",
+    Callback = function()
+        print(string.format(
+            "[defeat-anime-rng] merges %d, star ups %d, bought %d",
+            buyState.merges,
+            buyState.limitBreaks,
+            buyState.bought
+        ))
+
+        for _, line in ipairs(buyState.log) do
+            print(line)
+        end
+    end,
+})
+
 local RemotesTab = Window:CreateTab("Remotes", 6031075938)
 
 RemotesTab:CreateSection("Traffic")
@@ -956,11 +1605,19 @@ RemotesTab:CreateButton({
 
 local function teardown()
     stopRoll()
+    buyState.autoMerge = false
+    buyState.generation = buyState.generation + 1
     logger.running = false
 
     pcall(function()
         revealConnection:Disconnect()
     end)
+
+    if proxyConnection then
+        pcall(function()
+            proxyConnection:Disconnect()
+        end)
+    end
 
     if rareAnnounceConnection then
         pcall(function()
