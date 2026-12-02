@@ -30,6 +30,11 @@ local GAMES = {
 		universeId = 10552240401,
 		file = "Defeat Anime RNG/main.lua",
 	},
+	[93009544250034] = { -- Cut a Fruit - UniverseId 10611276848
+		name = "Cut a Fruit",
+		universeId = 10611276848,
+		file = "Cut a Fruit/main.lua",
+	},
 	-- Example for the next game:
 	-- [1234567890] = {
 	-- 	name = "Some Other Game",
