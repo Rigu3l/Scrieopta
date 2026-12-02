@@ -315,7 +315,7 @@ local SELL_SETTLE = 6     -- seconds to wait for the server to clear the stack
                           -- (the game's own sell animation takes ~3s for 15 boxes)
 local SELL_ROUNDS = 3     -- extra sell triggers allowed when a stack survives
 local CLEAR_RETRY = 8     -- seconds between attempts to clear a leftover stack
-local EMPTY_DROP = 6      -- seconds an empty stack is given before it is dropped
+local SELL_QUIET = 2      -- seconds after a sale before pickups are tried again
 
 local crate = {
     running = false,
@@ -326,8 +326,7 @@ local crate = {
     note = "idle",
     thread = nil,
     clearAt = 0,
-    emptySince = nil,
-    stuckCleared = 0,
+    nextPickupAt = 0,
 }
 
 local crateStatus = nil
@@ -396,20 +395,18 @@ local function updateCrateStatus(note)
     end
 
     local leftover = carriedStack() ~= nil and carriedCount() == 0
-    local hint = leftover and "\nempty carried stack still on you - clearing it" or ""
+    local hint = leftover and "\nsale finishing - the stack clears itself" or ""
 
     crateStatus:Set({
         Title = "Crates",
         Content = string.format(
-            "state: %s\ncarried: %d / %d\npickups: %d  sells: %d  boxes sold: %d\n"
-                .. "stuck stacks cleared: %d\n%s%s",
+            "state: %s\ncarried: %d / %d\npickups: %d  sells: %d  boxes sold: %d\n%s%s",
             crate.running and "running" or "stopped",
             carriedCount(),
             CRATE_MAX,
             crate.pickups,
             crate.sells,
             crate.soldBoxes,
-            crate.stuckCleared,
             crate.note or "idle",
             hint
         ),
@@ -455,6 +452,7 @@ local function triggerSell(sell)
     end
 
     crate.sells = crate.sells + 1
+    crate.nextPickupAt = os.clock() + SELL_QUIET
 
     return true
 end
@@ -502,24 +500,11 @@ local function clearCarry()
     return false
 end
 
--- Last resort for the leftover stack: the server emptied it but never
--- destroyed the model, so the game still thinks a box is in hand and pickups
--- stay off. With no box parts left there is nothing to sell, so the empty model
--- is dropped on this client and the carry resets - exactly what walking back to
--- the seller and selling by hand did.
-local function dropStuckStack()
-    local stack = carriedStack()
-
-    if not stack or #stackBoxParts() > 0 then
-        return false
-    end
-
-    stack:Destroy()
-    crate.stuckCleared = crate.stuckCleared + 1
-    updateCrateStatus("dropped the empty carried stack - carry is 0 again")
-
-    return true
-end
+-- The leftover stack is left alone on purpose. The server owns that model, and
+-- destroying it here only throws away the copy the game keeps filling: the next
+-- pickups go into a stack that is no longer visible on this client, the carry
+-- counter stays at 0 and pickup looks broken until the server hits its own 15
+-- box cap. Waiting for the server to clear it keeps pickup working.
 
 local function sellCrates()
     local sell = findSellPrompt()
@@ -539,7 +524,7 @@ local function sellCrates()
     crate.soldBoxes = crate.soldBoxes + boxes
 
     if not clearCarry() then
-        updateCrateStatus(string.format("sold %d boxes, but the carried stack will not clear - sell manually once", boxes))
+        updateCrateStatus(string.format("sold %d boxes - waiting for the server to clear the stack", boxes))
         return false
     end
 
@@ -562,6 +547,13 @@ local function crateTick()
     local pickup = findPrompt(plot and plot:FindFirstChild("Boxes"), "PickupBoxesPrompt")
 
     if pickup then
+        -- Picking up straight into a sale that is still running is what leaves
+        -- half-sold stacks behind, so the farm waits a moment first.
+        if os.clock() < crate.nextPickupAt then
+            updateCrateStatus("letting the sale finish")
+            return
+        end
+
         if firePrompt(pickup) then
             crate.pickups = crate.pickups + 1
             updateCrateStatus(string.format("picked up (carrying %d)", carried + 1))
@@ -577,48 +569,25 @@ local function crateTick()
         return
     end
 
-    -- Nothing visible in hand but the stack still exists: the leftover the sell
-    -- should have destroyed.
+    -- Nothing visible in hand but the stack model is still there. That is the
+    -- server finishing the sale, not a fault: the game's sell animation moves
+    -- the boxes out on this client before the server destroys the model.
     if carriedStack() then
-        local now = os.clock()
+        if #stackBoxParts() > 0 then
+            local now = os.clock()
 
-        if #stackBoxParts() == 0 then
-            crate.emptySince = crate.emptySince or now
-
-            if now - crate.emptySince >= EMPTY_DROP then
-                local dropped = dropStuckStack()
-
-                if not dropped and now >= crate.clearAt then
-                    crate.clearAt = now + CLEAR_RETRY
-                    sellCrates()
-                end
-            elseif now >= crate.clearAt then
+            if now >= crate.clearAt then
                 crate.clearAt = now + CLEAR_RETRY
                 sellCrates()
-
-                if carriedStack() and #stackBoxParts() == 0 then
-                    updateCrateStatus("empty carried stack - dropping it in a moment")
-                end
             else
-                updateCrateStatus("empty carried stack - clearing it shortly")
+                updateCrateStatus("leftover carried boxes - selling them shortly")
             end
-
-            return
-        end
-
-        crate.emptySince = nil
-
-        if now >= crate.clearAt then
-            crate.clearAt = now + CLEAR_RETRY
-            sellCrates()
         else
-            updateCrateStatus("leftover carried boxes - selling them")
+            updateCrateStatus("sale finishing - the server still has to clear the stack")
         end
 
         return
     end
-
-    crate.emptySince = nil
 
     updateCrateStatus("no crates on your plot")
 end
