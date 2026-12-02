@@ -60,14 +60,17 @@ See [`Defeat Anime RNG/`](Defeat%20Anime%20RNG/) — PlaceId 92606991708989, Uni
 - Seconds between rolls, stop after N rolls, roll once, go to roller.
 - Pause on uncollected Mythic+ on the stand (same CollectionService check the game's own warning popup uses), and a toggle to force the prompt enabled so the popup never gates the loop.
 - Results are read from the `FloatingRollDisplay` tagged model the server spawns: unit name plus its `Rarity` attribute, live counts per rarity, best pull, last pulls list, print to console.
+- **Purchase gate**: when a filtered unit is revealed, the loop stops until the matching proxy Tool appears in `UnitInventoryProxies`, then resumes on its own. A purchase that lands up to 2.5 s before the display spawns counts as a match (the server buys before the model is tagged). Timeout slider 3-30 s, default 10, so a refused buy can't stop the farm.
 
 **Auto Buy / Merge** — evolution-only purchase filter plus fuse.
 
 - Filter covers the 18 rollable evolution bases: David, Genos, Baek, Saitama, Johnny (Act 1), Jotaro, Isagi, Jinwoo, Gojo, Goku, Ichigo, Tanjiro, Asta, Luffy, Reze, Maturo, Sasuke, Griffith.
 - Accepted mutations: Genius, Seraph, Honored (each is +200% damage and a 3x price multiplier in `MutationDatabase`).
-- Apply pushes `AutoRollUnitBuyEvent(unit, true)` and `AutoRollUnitMutationEvent(unit, mutation, true)` for every pair, then `AutoBuyToggleEvent(true)`. That is the same server-side filter the game's own Auto Buy+ popup writes - the server decides what to buy, so nothing is spoofed and no purchase remote is invented.
+- Four remotes, in this order: `AutoBuyToggleEvent(true)` for Auto Buy+ itself, `AutoRollAdvancedToggleEvent(true)` for the per-unit rule set, then `AutoRollUnitBuyEvent(unit, true)` and `AutoRollUnitMutationEvent(unit, mutation, enabled)`. The advanced toggle is the one that makes the per-unit events mean anything - without it the server stores nothing and auto buy looks dead.
+- The server stores each unit rule as `Buy` plus an `Off` list, so the filter names all 15 `MutationDatabase` mutations per unit: the 3 wanted ones enabled, the other 12 off. An empty `Off` list means "buy every mutation", which is not what was asked for.
+- **Verify server rules** reads it back with `GetAutoRollPreferencesFunction:InvokeServer()` and prints `AutoBuyEnabled`, `AdvancedEnabled`, rule count and one unit's off-list. If all three wanted mutations come back in `Off`, the flag is being read the other way round and the filter re-pushes inverted automatically.
 - Requires the Auto Buy+ gamepass; the panel reads `OwnsAutoBuyGamepass` and says so.
-- Auto Merge / Star Up: `FuseRequestFunction:InvokeServer(unitId, 1, false, "Max")` to fuse every available copy, then `"LimitBreak"` with a stored copy id to push past the star cap. Evolution-units-only and skip-locked toggles, merge-once button, timestamped log.
+- Auto Merge / Star Up: `Info` first (`FuseRequestFunction:InvokeServer(unitId, nil, nil, "Info")`), then star up exactly as `StarUpUIController` does it, `(unitId, 1, true)`, repeating until the unit is maxed or out of free copies. `"LimitBreak"` with a stored copy id pushes past the star cap. Every merge logs unit, star before, star after and copies spent; every pass logs `N units, N merges, N skipped` plus the first refusal reasons. Evolution-units-only and skip-locked toggles, merge-once button.
 
 **Performance** — lag relief in two layers, all reversible.
 

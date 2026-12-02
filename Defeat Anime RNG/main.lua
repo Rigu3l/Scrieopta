@@ -262,6 +262,12 @@ local rollState = {
 
 local MAX_RECENT = 12
 
+-- Filled in by the auto-buy / purchase-gate section further down. The roll loop
+-- and the reveal feed both call through these, and both run after load.
+local noteReveal = nil
+local gateCheck = nil
+local gateReset = nil
+
 local statusParagraph = nil
 local recentParagraph = nil
 
@@ -466,6 +472,15 @@ end
 
 local function rollLoop(generation)
     while rollState.running and rollState.generation == generation do
+        -- Wait out a filtered pull before rolling over it.
+        if gateCheck then
+            gateCheck(generation)
+        end
+
+        if not rollState.running or rollState.generation ~= generation then
+            break
+        end
+
         rollOnce()
 
         if rollState.stopAfter > 0 and rollState.fired >= rollState.stopAfter then
@@ -497,6 +512,11 @@ end
 local function stopRoll()
     rollState.running = false
     rollState.generation = rollState.generation + 1
+
+    if gateReset then
+        gateReset()
+    end
+
     refreshStatus()
 end
 
@@ -548,6 +568,10 @@ local revealConnection = CollectionService:GetInstanceAddedSignal(REVEAL_TAG):Co
         end
 
         recordRoll(name, rarity)
+
+        if noteReveal then
+            noteReveal(name, instance:GetAttribute("Mutation"))
+        end
     end)
 end)
 
@@ -590,15 +614,27 @@ end)
 local buyUnitEvent = nil
 local buyMutationEvent = nil
 local autoBuyToggle = nil
+local advancedToggle = nil
+local getPrefsFunction = nil
 local fuseRequest = nil
-local adaptersResolved = false
 
-local function resolveAdapters()
-    if adaptersResolved then
-        return fuseRequest ~= nil and buyUnitEvent ~= nil
+local buyResolved = false
+local fuseResolved = false
+
+local function remoteFolder()
+    return ReplicatedStorage:FindFirstChild("RemoteEvents")
+end
+
+-- Buy and fuse are resolved separately on purpose. A build where one remote is
+-- missing must not silently disable the other, which is exactly what happened
+-- when both sat behind a single "adapters resolved" flag.
+local function resolveBuy()
+    if buyResolved then
+        return true
     end
 
-    local folder = ReplicatedStorage:FindFirstChild("RemoteEvents")
+    local folder = remoteFolder()
+
     if not folder then
         return false
     end
@@ -606,11 +642,29 @@ local function resolveAdapters()
     buyUnitEvent = folder:FindFirstChild("AutoRollUnitBuyEvent")
     buyMutationEvent = folder:FindFirstChild("AutoRollUnitMutationEvent")
     autoBuyToggle = folder:FindFirstChild("AutoBuyToggleEvent")
+    advancedToggle = folder:FindFirstChild("AutoRollAdvancedToggleEvent")
+    getPrefsFunction = folder:FindFirstChild("GetAutoRollPreferencesFunction")
+
+    buyResolved = buyUnitEvent ~= nil and buyMutationEvent ~= nil and autoBuyToggle ~= nil
+
+    return buyResolved
+end
+
+local function resolveFuse()
+    if fuseResolved then
+        return true
+    end
+
+    local folder = remoteFolder()
+
+    if not folder then
+        return false
+    end
+
     fuseRequest = folder:FindFirstChild("FuseRequestFunction")
+    fuseResolved = fuseRequest ~= nil
 
-    adaptersResolved = fuseRequest ~= nil and buyUnitEvent ~= nil
-
-    return adaptersResolved
+    return fuseResolved
 end
 
 local buyState = {
@@ -630,6 +684,7 @@ local buyState = {
     limitBreaks = 0,
     bought = 0,
     log = {},
+    server = nil,
 }
 
 local MAX_MERGE_LOG = 14
@@ -674,6 +729,113 @@ local function enabledMutations()
     return list
 end
 
+-- Every key of MutationDatabase. AutoRollController stores the advanced rule as
+-- Buy + Off, where Off is the list of mutations a unit must NOT be bought with.
+-- So the filter has to name the 12 mutations it rejects as well as the 3 it
+-- wants, otherwise an empty Off list means "buy every mutation".
+local ALL_MUTATIONS = {
+    "Gold",
+    "Diamond",
+    "Blossom",
+    "Honored",
+    "Angelic",
+    "Seraph",
+    "Astral",
+    "Genius",
+    "Ignited",
+    "Godspeed",
+    "Psychic",
+    "Sakura",
+    "Celestial",
+    "Evangelion",
+    "Dreamscape",
+}
+
+----------------------------------------------------------------------
+-- Purchase gate
+----------------------------------------------------------------------
+--
+-- The roll loop stops when a filtered unit is revealed and starts again on the
+-- matching proxy Tool appearing in UnitInventoryProxies. A timeout keeps a
+-- refused purchase from stopping the farm for good, and a purchase that landed
+-- a moment before the display spawned counts as a match.
+
+local gate = {
+    enabled = true,
+    timeout = 10,
+    pending = nil,
+    purchasedAt = {},
+}
+
+noteReveal = function(unitName, mutation)
+    if not gate.enabled or gate.pending then
+        return
+    end
+
+    if not isEvolutionUnit(unitName) then
+        return
+    end
+
+    if mutation and not EVOLUTION_MUTATION_SET[mutation] then
+        return
+    end
+
+    gate.pending = {
+        unit = unitName,
+        mutation = mutation,
+        at = os.clock(),
+    }
+end
+
+gateCheck = function(generation)
+    local pending = gate.pending
+
+    if not pending then
+        return
+    end
+
+    while gate.pending and rollState.running and rollState.generation == generation do
+        local boughtAt = gate.purchasedAt[pending.unit]
+
+        -- Server-side auto buy can land before the display is tagged.
+        if boughtAt and boughtAt >= pending.at - 2.5 then
+            gate.pending = nil
+            rollState.lastError = nil
+            refreshStatus()
+            return
+        end
+
+        if os.clock() - pending.at >= gate.timeout then
+            gate.pending = nil
+            pushLog(string.format(
+                "no purchase for %s%s in %.0fs - resuming",
+                pending.unit,
+                pending.mutation and (" (" .. pending.mutation .. ")") or "",
+                gate.timeout
+            ))
+            refreshStatus()
+            return
+        end
+
+        rollState.lastError = string.format(
+            "holding for %s%s (%.1fs)",
+            pending.unit,
+            pending.mutation and (" " .. pending.mutation) or "",
+            os.clock() - pending.at
+        )
+        refreshStatus()
+        task.wait(0.15)
+    end
+end
+
+gateReset = function()
+    gate.pending = nil
+end
+
+----------------------------------------------------------------------
+-- Buy filter
+----------------------------------------------------------------------
+
 local function refreshBuyStatus()
     if not buyStatusParagraph then
         return
@@ -682,28 +844,164 @@ local function refreshBuyStatus()
     local owned = LocalPlayer:GetAttribute("OwnsAutoBuyGamepass") == true
     local mutations = enabledMutations()
     local mutationText = #mutations > 0 and table.concat(mutations, ", ") or "none"
+    local server = buyState.server
+
+    local serverText = "not read yet"
+
+    if server then
+        serverText = string.format(
+            "AutoBuyEnabled=%s AdvancedEnabled=%s rules=%d",
+            tostring(server.autoBuy),
+            tostring(server.advanced),
+            server.rules or 0
+        )
+
+        if server.sample then
+            serverText = serverText .. string.format(
+                "\nsample %s: buy=%s off=%s",
+                server.sample.unit,
+                tostring(server.sample.buy),
+                #server.sample.off > 0 and table.concat(server.sample.off, ",") or "none"
+            )
+        end
+    end
 
     buyStatusParagraph:Set({
         Title = "Filter state",
         Content = string.format(
-            "evolution units: %d\nmutations: %s\ngamepass Auto Buy+: %s\nfilters pushed: %s",
+            "evolution units: %d\nwanted mutations: %s\ngamepass Auto Buy+: %s\npushed: %s\nserver says: %s",
             #EVOLUTION_ORDER,
             mutationText,
             owned and "owned" or "not owned",
-            buyState.applied and string.format("%s (%d units x %d mutations)", os.date("%H:%M:%S"), #EVOLUTION_ORDER, #mutations) or "no"
+            buyState.applied and string.format("%s (%d units x %d mutations)", os.date("%H:%M:%S"), #EVOLUTION_ORDER, #ALL_MUTATIONS) or "no",
+            serverText
         ),
     })
 end
 
--- Update semantics, read off AutoRollController:
---   AutoRollUnitBuyEvent:FireServer(unitName, enabled)
---   AutoRollUnitMutationEvent:FireServer(unitName, mutationName, enabled)
---   AutoBuyToggleEvent:FireServer(true)  -- the Auto Buy+ variant
--- enabled is the truthy value; the controller passes false when turning a
--- mutation filter off, so true means "buy me this one".
+-- AutoRollController's advanced rules are toggled by AutoRollAdvancedToggleEvent
+-- (line 627) and only then does AutoRollUnitBuyEvent / AutoRollUnitMutationEvent
+-- mean anything to the server. Missing that toggle is why the filter did nothing.
+local function fireBuy(...)
+    if not buyUnitEvent then
+        return
+    end
+
+    buyUnitEvent:FireServer(...)
+end
+
+local function fireMutation(...)
+    if not buyMutationEvent then
+        return
+    end
+
+    buyMutationEvent:FireServer(...)
+end
+
+local function readPrefs()
+    if not getPrefsFunction then
+        return nil
+    end
+
+    local ok, prefs = pcall(function()
+        return getPrefsFunction:InvokeServer()
+    end)
+
+    if ok and type(prefs) == "table" then
+        return prefs
+    end
+
+    return nil
+end
+
+local function ruleFor(prefs, unit)
+    for _, rule in ipairs(prefs.UnitRules or {}) do
+        if rule.Unit == unit then
+            return rule
+        end
+    end
+
+    return nil
+end
+
+local function offSet(rule)
+    local set = {}
+
+    for _, mutation in ipairs(rule and rule.Off or {}) do
+        set[mutation] = true
+    end
+
+    return set
+end
+
+local mutationPolarity = 1
+
+local function pushRules()
+    local wanted = {}
+
+    for _, mutation in ipairs(enabledMutations()) do
+        wanted[mutation] = true
+    end
+
+    for name in pairs(EVOLUTION_UNITS) do
+        pcall(fireBuy, name, true)
+
+        for _, mutation in ipairs(ALL_MUTATIONS) do
+            local accept = wanted[mutation] == true
+
+            if mutationPolarity < 0 then
+                accept = not accept
+            end
+
+            pcall(fireMutation, name, mutation, accept)
+        end
+
+        task.wait(0.02)
+    end
+end
+
+-- Reads the rules back off the server. If every wanted mutation came back in
+-- Off, the server reads the third argument the other way round and the rules
+-- are re-pushed inverted.
+local function verifyRules()
+    local prefs = readPrefs()
+
+    if not prefs then
+        return nil
+    end
+
+    local sampleUnit = EVOLUTION_ORDER[1]
+    local rule = ruleFor(prefs, sampleUnit)
+    local off = offSet(rule)
+    local wanted = enabledMutations()
+    local inOff = 0
+
+    for _, mutation in ipairs(wanted) do
+        if off[mutation] then
+            inOff = inOff + 1
+        end
+    end
+
+    local sample = rule and {
+        unit = sampleUnit,
+        buy = rule.Buy == true,
+        off = rule.Off or {},
+    } or nil
+
+    buyState.server = {
+        autoBuy = prefs.AutoBuyEnabled == true,
+        advanced = prefs.AdvancedEnabled == true,
+        rules = #(prefs.UnitRules or {}),
+        sample = sample,
+        wantedInOff = inOff,
+    }
+
+    return prefs, inOff, #wanted
+end
+
 local function applyEvolutionFilters()
-    if not resolveAdapters() then
-        pushLog("apply failed - remotes not resolved yet")
+    if not resolveBuy() then
+        pushLog("apply failed - AutoRollUnitBuyEvent / AutoRollUnitMutationEvent missing")
         refreshBuyStatus()
         return false
     end
@@ -716,70 +1014,69 @@ local function applyEvolutionFilters()
         return false
     end
 
-    local fired = 0
+    -- Master switches first: Auto Buy+ on, then the advanced per-unit rules.
+    pcall(function()
+        autoBuyToggle:FireServer(true)
+    end)
 
-    for name in pairs(EVOLUTION_UNITS) do
-        if buyUnitEvent then
-            pcall(function()
-                buyUnitEvent:FireServer(name, true)
-            end)
-        end
-
-        for _, mutation in ipairs(mutations) do
-            if buyMutationEvent then
-                pcall(function()
-                    buyMutationEvent:FireServer(name, mutation, true)
-                end)
-                fired = fired + 1
-            end
-        end
-
-        -- Two remotes per unit; 0.05 keeps ~40 calls off a single frame.
-        task.wait(0.05)
+    if advancedToggle then
+        pcall(function()
+            advancedToggle:FireServer(true)
+        end)
+    else
+        pushLog("AutoRollAdvancedToggleEvent not found - per-unit rules may be ignored")
     end
 
-    if autoBuyToggle then
-        pcall(function()
-            autoBuyToggle:FireServer(true)
-        end)
+    task.wait(0.15)
+
+    pushRules()
+    task.wait(0.25)
+
+    local prefs, inOff, wantedCount = verifyRules()
+
+    if prefs and wantedCount > 0 and inOff == wantedCount then
+        mutationPolarity = -1
+        pushLog("server read the mutation flag inverted - re-pushing")
+        pushRules()
+        task.wait(0.25)
+        verifyRules()
     end
 
     buyState.applied = true
     buyState.lastApply = os.clock()
-    pushLog(string.format("pushed %d mutation filters across %d units", fired, #EVOLUTION_ORDER))
+    pushLog(string.format(
+        "pushed %d units x %d mutations (flag %s)",
+        #EVOLUTION_ORDER,
+        #ALL_MUTATIONS,
+        mutationPolarity > 0 and "true=want" or "true=reject"
+    ))
     refreshBuyStatus()
 
     return true
 end
 
 local function clearEvolutionFilters()
-    if not resolveAdapters() then
-        pushLog("clear failed - remotes not resolved yet")
+    if not resolveBuy() then
+        pushLog("clear failed - buy remotes missing")
         return false
     end
 
     for name in pairs(EVOLUTION_UNITS) do
-        pcall(function()
-            buyUnitEvent:FireServer(name, false)
-        end)
-
-        for _, mutation in ipairs(EVOLUTION_MUTATIONS) do
-            if buyMutationEvent then
-                pcall(function()
-                    buyMutationEvent:FireServer(name, mutation, false)
-                end)
-            end
-        end
-
-        task.wait(0.05)
+        pcall(fireBuy, name, false)
+        task.wait(0.02)
     end
 
     buyState.applied = false
-    pushLog("cleared buy filters for the evolution set")
+    pushLog("cleared buy rules for the evolution set")
+    verifyRules()
     refreshBuyStatus()
 
     return true
 end
+
+----------------------------------------------------------------------
+-- Merge / star up
+----------------------------------------------------------------------
 
 local function getProxyFolder()
     return ReplicatedStorage:FindFirstChild("UnitInventoryProxies")
@@ -802,13 +1099,10 @@ local function getOwnedUnits()
     return units
 end
 
--- FuseRequestFunction return shape, from FusionUIController line 799:
---   success, newStars, copiesUsed, unitId
--- The first argument is UnitInventory.remoteArg(), which unwraps a Tool to its
--- UnitId string. Proxies are client-side Tools, so the id is what the server
--- will accept.
+-- UnitInventory.remoteArg() unwraps a Tool to its UnitId attribute before the
+-- remote is called, so the id string is what the server expects.
 local function unitArg(tool)
-    if type(tool) ~= "Instance" then
+    if typeof(tool) ~= "Instance" then
         return nil
     end
 
@@ -821,38 +1115,104 @@ local function unitArg(tool)
     return nil
 end
 
-local function runFuse(tool)
-    if not resolveAdapters() then
-        return false
+-- Info shape, from StarUpUIController:
+--   { Copies = { {Id=..., HasTrait=..., BoundSet=..., Accessories=...}, ... },
+--     CanLimitBreak, Maxed, Stars, CostItem, Cost, Owned, BoundUnit }
+local function getUnitInfo(unitId)
+    if not resolveFuse() then
+        return nil
     end
 
-    local unitId = unitArg(tool)
+    local ok, info = pcall(function()
+        return fuseRequest:InvokeServer(unitId, nil, nil, "Info")
+    end)
 
-    if not unitId then
-        return false
+    if ok and type(info) == "table" then
+        return info
     end
 
-    local called, success, stars = pcall(function()
-        if buyState.fuseMax then
-            return fuseRequest:InvokeServer(unitId, 1, false, "Max")
-        end
+    return nil
+end
 
+-- Star up, exactly what StarUpUIController line 881 does:
+--   FuseRequestFunction:InvokeServer(unitId, 1, true)
+--   -> called, success, newStars, copiesUsed, unitId
+local function starUp(unitId)
+    local ok, success, stars, copies, newId = pcall(function()
         return fuseRequest:InvokeServer(unitId, 1, true)
     end)
 
-    if called and success then
-        buyState.merges = buyState.merges + 1
-        pushLog(string.format("fused %s -> %s star", tool.Name, tostring(stars)))
-        return true
+    return ok, success, stars, copies, newId
+end
+
+local MAX_MERGES_PER_UNIT = 20
+
+local function mergeUnit(tool)
+    local unitId = unitArg(tool)
+
+    if not unitId then
+        return 0, "no UnitId on the proxy"
     end
 
-    return false
+    local info = getUnitInfo(unitId)
+
+    if not info then
+        return 0, "Info returned nothing"
+    end
+
+    if info.Maxed then
+        return 0, "maxed"
+    end
+
+    if type(info.Copies) ~= "table" or #info.Copies < 1 then
+        return 0, "no spare copies"
+    end
+
+    local merges = 0
+
+    for _ = 1, (buyState.fuseMax and MAX_MERGES_PER_UNIT or 1) do
+        local current = getUnitInfo(unitId)
+
+        if not current or current.Maxed then
+            break
+        end
+
+        if type(current.Copies) ~= "table" or #current.Copies < 1 then
+            break
+        end
+
+        local ok, success, stars, used, newId = starUp(unitId)
+
+        if not ok then
+            return merges, "request errored"
+        end
+
+        if not success then
+            return merges, tostring(stars)
+        end
+
+        merges = merges + 1
+
+        if type(newId) == "string" then
+            unitId = newId
+        end
+
+        pushLog(string.format(
+            "merged %s %d->%s star (%s copy)",
+            tool.Name,
+            current.Stars or 0,
+            tostring(stars),
+            tostring(used or 1)
+        ))
+    end
+
+    return merges, nil
 end
 
 -- Limit break spends one stored copy to push the star cap. Info first, so a
 -- unit with a single copy is never touched.
 local function runLimitBreak(tool)
-    if not resolveAdapters() then
+    if not resolveFuse() then
         return false
     end
 
@@ -862,11 +1222,9 @@ local function runLimitBreak(tool)
         return false
     end
 
-    local infoCalled, info = pcall(function()
-        return fuseRequest:InvokeServer(unitId, nil, nil, "Info")
-    end)
+    local info = getUnitInfo(unitId)
 
-    if not infoCalled or type(info) ~= "table" or not info.CanLimitBreak then
+    if not info or not info.CanLimitBreak then
         return false
     end
 
@@ -876,8 +1234,7 @@ local function runLimitBreak(tool)
         return false
     end
 
-    local copy = copies[1]
-    local copyId = type(copy) == "table" and copy.Id or nil
+    local copyId = type(copies[1]) == "table" and copies[1].Id or nil
 
     if not copyId then
         return false
@@ -889,7 +1246,7 @@ local function runLimitBreak(tool)
 
     if called and success then
         buyState.limitBreaks = buyState.limitBreaks + 1
-        pushLog(string.format("star up %s (limit break)", tool.Name))
+        pushLog(string.format("limit break %s", tool.Name))
         return true
     end
 
@@ -897,25 +1254,57 @@ local function runLimitBreak(tool)
 end
 
 local function mergePass()
-    for _, tool in ipairs(getOwnedUnits()) do
-        if not tool.Parent then
-            break
-        end
+    if not resolveFuse() then
+        pushLog("merge skipped - FuseRequestFunction not found")
+        return
+    end
 
-        local allowed = not buyState.evolutionOnly or isEvolutionUnit(tool.Name)
-        local locked = buyState.skipLocked and tool:GetAttribute("Locked") == true
+    local units = getOwnedUnits()
+    local scanned = 0
+    local merged = 0
+    local refused = 0
+    local reasons = {}
 
-        if allowed and not locked then
-            if runFuse(tool) then
-                task.wait(0.15)
-            end
+    for _, tool in ipairs(units) do
+        -- A fuse replaces the proxy, so the old one can already be gone. Skip it,
+        -- do not break the pass.
+        if tool.Parent then
+            local allowed = not buyState.evolutionOnly or isEvolutionUnit(tool.Name)
+            local locked = buyState.skipLocked and tool:GetAttribute("Locked") == true
 
-            if buyState.limitBreak and tool.Parent then
-                if runLimitBreak(tool) then
-                    task.wait(0.15)
+            if allowed and not locked then
+                scanned = scanned + 1
+
+                local count, reason = mergeUnit(tool)
+                merged = merged + count
+
+                if count == 0 then
+                    refused = refused + 1
+
+                    if reason and reason ~= "maxed" and reason ~= "no spare copies" and #reasons < 3 then
+                        reasons[#reasons + 1] = tool.Name .. ": " .. reason
+                    end
                 end
+
+                if buyState.limitBreak and tool.Parent then
+                    if runLimitBreak(tool) then
+                        task.wait(0.1)
+                    end
+                end
+
+                task.wait(0.1)
             end
         end
+    end
+
+    if merged > 0 or #reasons > 0 then
+        pushLog(string.format(
+            "pass: %d units, %d merges, %d skipped%s",
+            scanned,
+            merged,
+            refused,
+            #reasons > 0 and (" - " .. table.concat(reasons, "; ")) or ""
+        ))
     end
 end
 
@@ -938,7 +1327,7 @@ local function startMerge()
 
     buyState.autoMerge = true
     buyState.generation = buyState.generation + 1
-    pushLog("auto merge on")
+    pushLog(string.format("auto merge on - %d owned units", #getOwnedUnits()))
     task.spawn(mergeLoop, buyState.generation)
 end
 
@@ -948,8 +1337,13 @@ local function stopMerge()
     pushLog("auto merge off")
 end
 
--- A purchase shows up as a new proxy Tool in UnitInventoryProxies, carrying the
--- Mutation attribute the server gave it.
+----------------------------------------------------------------------
+-- Purchase watch
+----------------------------------------------------------------------
+
+-- A purchase shows up as a new proxy Tool in UnitInventoryProxies carrying the
+-- Mutation attribute the server gave it. Timestamped for every unit, because
+-- the roll gate has to know whether a filtered pull was bought.
 local proxyConnection = nil
 
 local function watchProxies()
@@ -961,15 +1355,16 @@ local function watchProxies()
 
     proxyConnection = folder.ChildAdded:Connect(function(child)
         task.defer(function()
-            if not child:IsA("Tool") or not child.Parent then
-                return
-            end
-
-            if not isEvolutionUnit(child.Name) then
+            if typeof(child) ~= "Instance" or not child:IsA("Tool") or not child.Parent then
                 return
             end
 
             local mutation = child:GetAttribute("Mutation")
+            gate.purchasedAt[child.Name] = os.clock()
+
+            if not isEvolutionUnit(child.Name) then
+                return
+            end
 
             if mutation and not EVOLUTION_MUTATION_SET[mutation] then
                 return
@@ -988,14 +1383,14 @@ end
 task.spawn(function()
     local deadline = os.clock() + 30
 
-    while os.clock() < deadline do
-        if resolveAdapters() then
-            break
-        end
+    while os.clock() < deadline and not getProxyFolder() do
         task.wait(0.5)
     end
 
     watchProxies()
+    resolveBuy()
+    resolveFuse()
+    verifyRules()
     refreshBuyStatus()
 end)
 
@@ -1877,6 +2272,33 @@ RollTab:CreateButton({
     end,
 })
 
+RollTab:CreateSection("Purchase gate")
+
+RollTab:CreateToggle({
+    Name = "Hold rolling until a filtered pull is bought",
+    CurrentValue = true,
+    Flag = "gateRoll",
+    Callback = function(enabled)
+        gate.enabled = enabled
+
+        if not enabled then
+            gate.pending = nil
+        end
+    end,
+})
+
+RollTab:CreateSlider({
+    Name = "Give up after",
+    Range = { 3, 30 },
+    Increment = 1,
+    Suffix = "s",
+    CurrentValue = 10,
+    Flag = "gateTimeout",
+    Callback = function(value)
+        gate.timeout = value
+    end,
+})
+
 RollTab:CreateSection("Stats")
 
 statusParagraph = RollTab:CreateParagraph({
@@ -1978,6 +2400,35 @@ BuyTab:CreateButton({
     end,
 })
 
+BuyTab:CreateButton({
+    Name = "Verify server rules (read back what the server stored)",
+    Callback = function()
+        task.spawn(function()
+            local prefs = verifyRules()
+
+            if not prefs then
+                pushLog("verify failed - GetAutoRollPreferencesFunction returned nothing")
+                refreshBuyStatus()
+                return
+            end
+
+            local sampleUnit = EVOLUTION_ORDER[1]
+            local rule = ruleFor(prefs, sampleUnit)
+            local off = rule and table.concat(rule.Off or {}, ", ") or "no rule stored"
+
+            pushLog(string.format(
+                "server: AutoBuy=%s Advanced=%s rules=%d",
+                tostring(prefs.AutoBuyEnabled == true),
+                tostring(prefs.AdvancedEnabled == true),
+                #(prefs.UnitRules or {})
+            ))
+
+            pushLog(string.format("%s off-list: %s", sampleUnit, off))
+            refreshBuyStatus()
+        end)
+    end,
+})
+
 BuyTab:CreateSection("Mutations to accept")
 
 BuyTab:CreateToggle({
@@ -2052,7 +2503,7 @@ BuyTab:CreateToggle({
 })
 
 BuyTab:CreateToggle({
-    Name = "Fuse max (fuse every available copy)",
+    Name = "Merge every copy this pass (off = one merge per pass)",
     CurrentValue = true,
     Flag = "fuseMax",
     Callback = function(enabled)
