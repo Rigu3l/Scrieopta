@@ -69,6 +69,16 @@ See [`Defeat Anime RNG/`](Defeat%20Anime%20RNG/) — PlaceId 92606991708989, Uni
 - Requires the Auto Buy+ gamepass; the panel reads `OwnsAutoBuyGamepass` and says so.
 - Auto Merge / Star Up: `FuseRequestFunction:InvokeServer(unitId, 1, false, "Max")` to fuse every available copy, then `"LimitBreak"` with a stored copy id to push past the star cap. Evolution-units-only and skip-locked toggles, merge-once button, timestamped log.
 
+**Performance** — lag relief in two layers, all reversible.
+
+- **Game FPSBoost** button pushes `FPSBoost = true` through `SetSettingRequestFunction`, the same write the game's settings menu does. That setting turns off Bloom, DepthOfField, SunRays and `GlobalShadows`, mutes every world Sound except music, culls `CollectionService("Enemy")` instances and culls other players' bases — see `FPSBoostController`.
+- **Local sweep**, for what FPSBoost leaves alone: `ParticleEmitter` / `Beam` / `Trail` / `Fire` / `Smoke` / `Sparkles` disabled, `Light.Brightness` zeroed, every `SurfaceGui` / `BillboardGui` in the world disabled (`LayerCollector`), `Decal` / `Texture` and `BasePart.Transparency` set to 1 for map decoration (`MapDecoration`, `MapAssets`) and for every base that is not yours.
+- Nothing is destroyed or re-parented. Every original value is stashed; each toggle restores everything first and re-applies the layers that are still on, so layers can't half-restore each other. Your own base and character are never touched.
+- Streamed-in content inherits the current state through `workspace.DescendantAdded`, checked by walking ancestors rather than rescanning the map.
+- **Executor-only**: `settings().Rendering.QualityLevel = Level01` and `setfpscap(240)`, both guarded - if the injector doesn't expose them the toggle just reports it.
+- **Session** panel: live FPS, ping, the game's own `FPSBoost` value, and how many effects / GUIs / parts are hidden.
+- Unloading the UI restores the local sweep.
+
 **Remotes** — every RemoteEvent / RemoteFunction the client touches, full path and arguments.
 
 - `<--` outbound, `FireServer` / `InvokeServer`

@@ -4,7 +4,9 @@
 -- Tab 1  Auto Roll       : fires the roll stand's ProximityPrompt on a timer, tracks results
 -- Tab 2  Auto Buy / Merge: server-side buy filter for evolution units x Genius/Seraph/Honored,
 --                          plus fuse / star up over owned copies
--- Tab 3  Remotes         : live RemoteEvent / RemoteFunction logger (outbound + inbound)
+-- Tab 3  Performance     : the game's own FPSBoost setting + a local, fully reversible
+--                          sweep of effects, GUIs, decals, map decoration, other bases
+-- Tab 4  Remotes         : live RemoteEvent / RemoteFunction logger (outbound + inbound)
 --
 -- Why the roll never showed up in RemoteSpy: the client does not fire a remote to
 -- roll. The roll stand is a ProximityPrompt on the player's own base; the SERVER
@@ -998,8 +1000,560 @@ task.spawn(function()
 end)
 
 ----------------------------------------------------------------------
+-- Performance
+----------------------------------------------------------------------
+--
+-- Two layers, because the game already ships its own boost pipeline.
+--
+-- Layer 1 - the game's own FPSBoost (FPSBoostController):
+--   Lighting.Bloom / DepthOfField / SunRays off, GlobalShadows off, every
+--   Sound in Workspace except music muted, CollectionService("Enemy") culled,
+--   other-base scenery and units culled. Flipped through the same remote its
+--   settings menu writes: SetSettingRequestFunction:InvokeServer(key, value).
+--
+-- Layer 2 - what FPSBoost never touches, done locally here:
+--   ParticleEmitter / Beam / Trail / Fire / Smoke / Sparkles / Lights
+--   SurfaceGui / BillboardGui (damage numbers, name tags, shop boards)
+--   Decal / Texture
+--   MapDecoration / MapAssets parts
+--   every base that is not yours
+--
+-- Nothing is destroyed or re-parented. Effects get Enabled = false, lights get
+-- Brightness = 0, parts and decals get Transparency = 1, and every original
+-- value is stashed so restore puts back exactly what was changed. Parts stay in
+-- the DataModel, so no server logic that walks the map notices.
+--
+-- One shared stash, one reapply pass: every toggle restores everything first,
+-- then re-applies whichever layers are on. No layer can leave another's state
+-- half-restored.
+
+local RunService = game:GetService("RunService")
+
+local perf = {
+    effects = false,
+    worldGui = false,
+    decals = false,
+    decoration = false,
+    otherBases = false,
+    boost = false,
+    effectStash = {},
+    brightnessStash = {},
+    transparencyStash = {},
+    guiStash = {},
+    effectCount = 0,
+    partCount = 0,
+    guiCount = 0,
+    fps = 0,
+    frames = 0,
+    lastSample = os.clock(),
+    ownBase = nil,
+}
+
+local perfPanel = nil
+local perfStats = nil
+local perfNote = nil
+
+local function pushPerfNote(text)
+    if perfNote then
+        perfNote:Set({
+            Title = "Note",
+            Content = tostring(text),
+        })
+    else
+        print("[perf] " .. tostring(text))
+    end
+end
+
+local function isOwnCharacter(instance)
+    local character = LocalPlayer.Character
+
+    return character ~= nil and instance:IsDescendantOf(character)
+end
+
+local function findOwnBase()
+    if perf.ownBase and perf.ownBase.Parent then
+        return perf.ownBase
+    end
+
+    local bases = workspace:FindFirstChild("Bases")
+
+    if not bases then
+        return nil
+    end
+
+    local userId = tostring(LocalPlayer.UserId)
+
+    for _, base in ipairs(bases:GetChildren()) do
+        local owner = base:FindFirstChild("Owner")
+
+        if owner and owner:IsA("StringValue") and owner.Value == userId then
+            perf.ownBase = base
+            return base
+        end
+    end
+
+    return nil
+end
+
+local function isProtected(instance)
+    if isOwnCharacter(instance) then
+        return true
+    end
+
+    local ownBase = findOwnBase()
+
+    return ownBase ~= nil and instance:IsDescendantOf(ownBase)
+end
+
+local function disableEffect(instance)
+    if perf.effectStash[instance] or perf.brightnessStash[instance] then
+        return
+    end
+
+    if instance:IsA("Light") then
+        if isProtected(instance) then
+            return
+        end
+
+        perf.brightnessStash[instance] = instance.Brightness
+        instance.Brightness = 0
+        perf.effectCount = perf.effectCount + 1
+        return
+    end
+
+    if instance:IsA("ParticleEmitter") or instance:IsA("Beam") or instance:IsA("Trail")
+        or instance:IsA("Fire") or instance:IsA("Smoke") or instance:IsA("Sparkles") then
+        if isProtected(instance) then
+            return
+        end
+
+        perf.effectStash[instance] = instance.Enabled
+        instance.Enabled = false
+        perf.effectCount = perf.effectCount + 1
+    end
+end
+
+local function disableGui(instance)
+    if perf.guiStash[instance] or not instance:IsA("LayerCollector") then
+        return
+    end
+
+    if isProtected(instance) then
+        return
+    end
+
+    perf.guiStash[instance] = instance.Enabled
+    instance.Enabled = false
+    perf.guiCount = perf.guiCount + 1
+end
+
+local function hideSurface(instance)
+    if perf.transparencyStash[instance] then
+        return
+    end
+
+    if not (instance:IsA("BasePart") or instance:IsA("Decal") or instance:IsA("Texture")) then
+        return
+    end
+
+    if isProtected(instance) then
+        return
+    end
+
+    perf.transparencyStash[instance] = instance.Transparency
+    instance.Transparency = 1
+    perf.partCount = perf.partCount + 1
+end
+
+local function restoreEffects()
+    for instance, original in pairs(perf.effectStash) do
+        if instance.Parent then
+            instance.Enabled = original
+        end
+    end
+
+    for instance, original in pairs(perf.brightnessStash) do
+        if instance.Parent then
+            instance.Brightness = original
+        end
+    end
+
+    perf.effectStash = {}
+    perf.brightnessStash = {}
+    perf.effectCount = 0
+end
+
+local function restoreGuis()
+    for instance, original in pairs(perf.guiStash) do
+        if instance.Parent then
+            instance.Enabled = original
+        end
+    end
+
+    perf.guiStash = {}
+    perf.guiCount = 0
+end
+
+local function restoreTransparency()
+    for instance, original in pairs(perf.transparencyStash) do
+        if instance.Parent then
+            instance.Transparency = original
+        end
+    end
+
+    perf.transparencyStash = {}
+    perf.partCount = 0
+end
+
+local function sweep(target, handler)
+    if not target then
+        return
+    end
+
+    for _, descendant in ipairs(target:GetDescendants()) do
+        handler(descendant)
+    end
+end
+
+local function decorationRoots()
+    local roots = {}
+
+    for _, name in ipairs({ "MapDecoration", "MapAssets" }) do
+        local root = workspace:FindFirstChild(name)
+
+        if root then
+            roots[#roots + 1] = root
+        end
+    end
+
+    return roots
+end
+
+local function otherBases()
+    local bases = workspace:FindFirstChild("Bases")
+    local list = {}
+
+    if not bases then
+        return list
+    end
+
+    local ownBase = findOwnBase()
+
+    for _, base in ipairs(bases:GetChildren()) do
+        if base ~= ownBase then
+            list[#list + 1] = base
+        end
+    end
+
+    return list
+end
+
+local function refreshPanel()
+    if not perfPanel then
+        return
+    end
+
+    perfPanel:Set({
+        Title = "Local sweep",
+        Content = string.format(
+            "effects off: %s  (%d)\nworld GUIs off: %s  (%d)\ndecals off: %s\nmap decoration hidden: %s\nother bases hidden: %s\nparts hidden: %d",
+            perf.effects and "on" or "off",
+            perf.effectCount,
+            perf.worldGui and "on" or "off",
+            perf.guiCount,
+            perf.decals and "on" or "off",
+            perf.decoration and "on" or "off",
+            perf.otherBases and "on" or "off",
+            perf.partCount
+        ),
+    })
+end
+
+-- Restore everything, then re-apply the layers that are on. Idempotent.
+local function reapply()
+    local wantEffects = perf.effects
+    local wantGui = perf.worldGui
+    local wantDecals = perf.decals
+    local wantDecoration = perf.decoration
+    local wantOtherBases = perf.otherBases
+
+    restoreEffects()
+    restoreGuis()
+    restoreTransparency()
+
+    if wantEffects then
+        sweep(workspace, disableEffect)
+    end
+
+    if wantGui then
+        sweep(workspace, disableGui)
+    end
+
+    if wantDecoration then
+        for _, root in ipairs(decorationRoots()) do
+            sweep(root, hideSurface)
+        end
+    end
+
+    if wantOtherBases then
+        for _, base in ipairs(otherBases()) do
+            sweep(base, hideSurface)
+        end
+    end
+
+    if wantDecals then
+        sweep(workspace, hideSurface)
+    end
+
+    refreshPanel()
+end
+
+local function refreshStats()
+    if not perfStats then
+        return
+    end
+
+    local ping = 0
+    local okPing, pingValue = pcall(function()
+        return game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue()
+    end)
+
+    if okPing and type(pingValue) == "number" then
+        ping = pingValue
+    end
+
+    local boost = "unknown"
+    local modules = ReplicatedStorage:FindFirstChild("GeneralUseModules")
+    local settingsModule = modules and modules:FindFirstChild("ClientSettings")
+
+    if settingsModule then
+        local loaded, module = pcall(require, settingsModule)
+
+        if loaded and type(module) == "table" and type(module.Get) == "function" then
+            local got, value = pcall(module.Get, "FPSBoost")
+            boost = (got and value == true) and "on" or "off"
+        end
+    end
+
+    perfStats:Set({
+        Title = "Session",
+        Content = string.format(
+            "fps: %.0f\nping: %.0f ms\ngame FPSBoost: %s\nhidden: %d effects, %d GUIs, %d parts",
+            perf.fps,
+            ping,
+            boost,
+            perf.effectCount,
+            perf.guiCount,
+            perf.partCount
+        ),
+    })
+end
+
+RunService.RenderStepped:Connect(function()
+    perf.frames = perf.frames + 1
+
+    local now = os.clock()
+    local elapsed = now - perf.lastSample
+
+    if elapsed >= 1 then
+        perf.fps = perf.frames / elapsed
+        perf.frames = 0
+        perf.lastSample = now
+        refreshStats()
+    end
+end)
+
+-- Streamed-in content inherits whatever is currently on. Cheap path: class
+-- filter runs before any ancestor walk, and the base/decoration checks walk
+-- up instead of scanning children.
+local function insideDecoration(instance)
+    for _, root in ipairs(decorationRoots()) do
+        if instance:IsDescendantOf(root) then
+            return true
+        end
+    end
+
+    return false
+end
+
+local function insideOtherBase(instance)
+    local bases = workspace:FindFirstChild("Bases")
+
+    if not bases then
+        return false
+    end
+
+    local ownBase = findOwnBase()
+    local node = instance
+
+    while node and node.Parent do
+        if node.Parent == bases then
+            return node ~= ownBase
+        end
+
+        node = node.Parent
+    end
+
+    return false
+end
+
+workspace.DescendantAdded:Connect(function(descendant)
+    if perf.effects then
+        disableEffect(descendant)
+    end
+
+    if perf.worldGui then
+        disableGui(descendant)
+    end
+
+    if perf.decals then
+        hideSurface(descendant)
+        return
+    end
+
+    if perf.otherBases and insideOtherBase(descendant) then
+        hideSurface(descendant)
+        return
+    end
+
+    if perf.decoration and insideDecoration(descendant) then
+        hideSurface(descendant)
+    end
+end)
+
+-- Game settings ------------------------------------------------------------
+
+local function settingRemote()
+    local folder = ReplicatedStorage:FindFirstChild("RemoteEvents")
+
+    return folder and folder:FindFirstChild("SetSettingRequestFunction")
+end
+
+-- Keys read straight out of ClientSettings defaults: FPSBoost, Effects,
+-- OtherPlayerEffects. FPSBoost already forces the other two false through
+-- ClientSettings.GetEffective, so the extra calls only matter on a build where
+-- that coupling is missing.
+local function pushSetting(key, value)
+    local remote = settingRemote()
+
+    if not remote then
+        return false
+    end
+
+    return (pcall(function()
+        remote:InvokeServer(key, value)
+    end))
+end
+
+local function setGameBoost(enabled)
+    perf.boost = enabled
+
+    pushSetting("FPSBoost", enabled)
+    task.wait(0.1)
+    pushSetting("Effects", not enabled)
+    task.wait(0.1)
+    pushSetting("OtherPlayerEffects", not enabled)
+end
+
+-- Forward declaration: the executor-only toggles live below, and restoreAll
+-- has to be able to switch them back on unload.
+local setLowQuality
+
+local function restoreAll()
+    perf.effects = false
+    perf.worldGui = false
+    perf.decals = false
+    perf.decoration = false
+    perf.otherBases = false
+
+    reapply()
+
+    if setLowQuality then
+        setLowQuality(false)
+    end
+end
+
+-- Both are optional: settings() and setfpscap() only exist on some injectors,
+-- so every call is guarded and a missing API just returns false.
+local perfExtra = {
+    quality = nil,
+    lowQuality = false,
+    capped = false,
+}
+
+local function readQuality()
+    local ok, value = pcall(function()
+        return settings().Rendering.QualityLevel
+    end)
+
+    if ok then
+        return value
+    end
+
+    return nil
+end
+
+local function setQuality(level)
+    return (pcall(function()
+        settings().Rendering.QualityLevel = level
+    end))
+end
+
+setLowQuality = function(enabled)
+    perfExtra.lowQuality = enabled
+
+    if enabled then
+        if perfExtra.quality == nil then
+            perfExtra.quality = readQuality()
+        end
+
+        setQuality(Enum.QualityLevel.Level01)
+        return true
+    end
+
+    if perfExtra.quality ~= nil then
+        setQuality(perfExtra.quality)
+    end
+
+    return true
+end
+
+-- Most injectors expose setfpscap(n); one call lifts the 60 cap.
+local function setFpsCap(cap)
+    local fn = setfpscap
+
+    if type(fn) ~= "function" then
+        return false
+    end
+
+    return (pcall(fn, cap))
+end
+
+local function applyHeavyPreset()
+    task.spawn(function()
+        setGameBoost(true)
+        task.wait(0.2)
+
+        perf.effects = true
+        perf.worldGui = true
+        perf.decals = true
+        perf.decoration = true
+        perf.otherBases = true
+
+        reapply()
+        setLowQuality(true)
+        setFpsCap(240)
+
+        pushPerfNote("Preset applied. The toggle switches above keep the last value you set them to; the Local sweep panel is the live state.")
+    end)
+end
+
+----------------------------------------------------------------------
 -- Remote logger (tab 3)
 ----------------------------------------------------------------------
+
+
+
 
 local MAX_LINES = 14
 local MAX_LOG_LINES = 400
@@ -1557,6 +2111,138 @@ BuyTab:CreateButton({
     end,
 })
 
+local PerfTab = Window:CreateTab("Performance", 6034689657)
+
+PerfTab:CreateSection("Game settings")
+
+PerfTab:CreateParagraph({
+    Title = "What the game already does",
+    Content = "FPSBoost (its own setting) turns off Bloom, DepthOfField, SunRays and GlobalShadows, mutes every world sound except music, culls tagged enemies and everything on other players' bases.\n\nPushing it through SetSettingRequestFunction is the same write its settings menu does, so it survives a rejoin.",
+})
+
+PerfTab:CreateButton({
+    Name = "Turn game FPSBoost on",
+    Callback = function()
+        task.spawn(setGameBoost, true)
+    end,
+})
+
+PerfTab:CreateButton({
+    Name = "Turn game FPSBoost off",
+    Callback = function()
+        task.spawn(setGameBoost, false)
+    end,
+})
+
+PerfTab:CreateSection("Local sweep (what FPSBoost misses)")
+
+PerfTab:CreateButton({
+    Name = "Apply everything (game boost + full local sweep)",
+    Callback = applyHeavyPreset,
+})
+
+PerfTab:CreateToggle({
+    Name = "Particles, trails, beams, lights",
+    CurrentValue = false,
+    Flag = "perfEffects",
+    Callback = function(enabled)
+        perf.effects = enabled
+        reapply()
+    end,
+})
+
+PerfTab:CreateToggle({
+    Name = "World GUIs (damage numbers, shop boards)",
+    CurrentValue = false,
+    Flag = "perfGui",
+    Callback = function(enabled)
+        perf.worldGui = enabled
+        reapply()
+    end,
+})
+
+PerfTab:CreateToggle({
+    Name = "Decals and textures",
+    CurrentValue = false,
+    Flag = "perfDecals",
+    Callback = function(enabled)
+        perf.decals = enabled
+        reapply()
+    end,
+})
+
+PerfTab:CreateToggle({
+    Name = "Map decoration (MapDecoration + MapAssets)",
+    CurrentValue = false,
+    Flag = "perfDecoration",
+    Callback = function(enabled)
+        perf.decoration = enabled
+        reapply()
+    end,
+})
+
+PerfTab:CreateToggle({
+    Name = "Other players' bases",
+    CurrentValue = false,
+    Flag = "perfBases",
+    Callback = function(enabled)
+        perf.otherBases = enabled
+        reapply()
+    end,
+})
+
+PerfTab:CreateButton({
+    Name = "Restore everything (local only)",
+    Callback = restoreAll,
+})
+
+PerfTab:CreateSection("Executor-only")
+
+PerfTab:CreateToggle({
+    Name = "Quality level 1 (needs an injector that exposes settings())",
+    CurrentValue = false,
+    Flag = "perfQuality",
+    Callback = function(enabled)
+        if setLowQuality then
+            setLowQuality(enabled)
+        end
+    end,
+})
+
+PerfTab:CreateToggle({
+    Name = "Uncap FPS to 240 (needs setfpscap)",
+    CurrentValue = false,
+    Flag = "perfFpsCap",
+    Callback = function(enabled)
+        if enabled then
+            if not setFpsCap(240) then
+                pushPerfNote("setfpscap is not available in this executor")
+            end
+        else
+            setFpsCap(60)
+        end
+    end,
+})
+
+perfPanel = PerfTab:CreateParagraph({
+    Title = "Local sweep",
+    Content = "idle",
+})
+
+perfNote = PerfTab:CreateParagraph({
+    Title = "Note",
+    Content = "settings() and setfpscap are executor APIs; if they are missing the toggles above do nothing.",
+})
+
+PerfTab:CreateSection("Session")
+
+perfStats = PerfTab:CreateParagraph({
+    Title = "Session",
+    Content = "measuring",
+})
+
+refreshPanel()
+
 local RemotesTab = Window:CreateTab("Remotes", 6031075938)
 
 RemotesTab:CreateSection("Traffic")
@@ -1608,6 +2294,7 @@ local function teardown()
     buyState.autoMerge = false
     buyState.generation = buyState.generation + 1
     logger.running = false
+    restoreAll()
 
     pcall(function()
         revealConnection:Disconnect()
