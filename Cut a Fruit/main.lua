@@ -53,9 +53,13 @@
 --
 -- Lag / client-side cleanup (Performance tab):
 --   Everything there is local to this client - other plots are hidden with
---   LocalTransparencyModifier, their effects are disabled, decor models are
---   dropped, and shadows/quality are render settings. Nothing is fired at the
---   server, so your own plot keeps cutting, picking up and selling normally.
+--   LocalTransparencyModifier and frozen (no collision, no physics), their
+--   effects are disabled, decor models are dropped, other plots' fruit and cut
+--   pieces (CollectionService tags "Fruit" / "CutPiece" / "ConvoyerMovable")
+--   are pruned, and shadows/quality are render settings. A sweep runs every
+--   few seconds because the game keeps spawning parts and re-enabling what was
+--   turned off. Nothing is fired at the server, so your own plot keeps cutting,
+--   picking up and selling normally.
 --
 -- Usage:
 --   loadstring(game:HttpGet("https://raw.githubusercontent.com/sidneyy1/Scrieopta/main/Cut%20a%20Fruit/main.lua"))()
@@ -285,14 +289,33 @@ local function findPrompt(root, promptName)
     return nil
 end
 
+-- Same search, ignoring Enabled: the game's SellPrompt script flips the prompt
+-- on and off around a sale, and a prompt that is off for a moment is still the
+-- one to use. The hub enables it locally for the single trigger.
+local function findPromptAny(root, promptName)
+    if not root then
+        return nil
+    end
+
+    for _, item in ipairs(root:GetDescendants()) do
+        if item:IsA("ProximityPrompt") and item.Name == promptName then
+            return item
+        end
+    end
+
+    return nil
+end
+
 ----------------------------------------------------------------------
 -- Crates
 ----------------------------------------------------------------------
 
 local CRATE_MAX = 15
-local SELL_SETTLE = 3     -- seconds to wait for the server to clear the stack
+local SELL_SETTLE = 6     -- seconds to wait for the server to clear the stack
+                          -- (the game's own sell animation takes ~3s for 15 boxes)
 local SELL_ROUNDS = 3     -- extra sell triggers allowed when a stack survives
 local CLEAR_RETRY = 8     -- seconds between attempts to clear a leftover stack
+local EMPTY_DROP = 6      -- seconds an empty stack is given before it is dropped
 
 local crate = {
     running = false,
@@ -303,6 +326,8 @@ local crate = {
     note = "idle",
     thread = nil,
     clearAt = 0,
+    emptySince = nil,
+    stuckCleared = 0,
 }
 
 local crateStatus = nil
@@ -341,6 +366,26 @@ local function carriedCount()
     return #carriedParts()
 end
 
+-- Every Box part in the stack, visible or not. This separates "the game is
+-- still animating a sale" (parts are there but hidden for a moment) from "the
+-- stack is really empty and the server never destroyed it".
+local function stackBoxParts()
+    local stack = carriedStack()
+    local parts = {}
+
+    if not stack then
+        return parts
+    end
+
+    for _, part in ipairs(stack:GetChildren()) do
+        if part:IsA("BasePart") and part.Name:match("^Box%d+$") then
+            parts[#parts + 1] = part
+        end
+    end
+
+    return parts
+end
+
 local function updateCrateStatus(note)
     if note then
         crate.note = note
@@ -351,18 +396,20 @@ local function updateCrateStatus(note)
     end
 
     local leftover = carriedStack() ~= nil and carriedCount() == 0
-    local hint = leftover and "\nempty carried stack still on you - selling it off" or ""
+    local hint = leftover and "\nempty carried stack still on you - clearing it" or ""
 
     crateStatus:Set({
         Title = "Crates",
         Content = string.format(
-            "state: %s\ncarried: %d / %d\npickups: %d  sells: %d  boxes sold: %d\n%s%s",
+            "state: %s\ncarried: %d / %d\npickups: %d  sells: %d  boxes sold: %d\n"
+                .. "stuck stacks cleared: %d\n%s%s",
             crate.running and "running" or "stopped",
             carriedCount(),
             CRATE_MAX,
             crate.pickups,
             crate.sells,
             crate.soldBoxes,
+            crate.stuckCleared,
             crate.note or "idle",
             hint
         ),
@@ -371,8 +418,9 @@ end
 
 local function findSellPrompt()
     local plot = resolvePlot()
+    local sell = plot and plot:FindFirstChild("Sell")
 
-    return findPrompt(plot and plot:FindFirstChild("Sell"), "SellPrompt")
+    return findPrompt(sell, "SellPrompt") or findPromptAny(sell, "SellPrompt")
 end
 
 local function triggerSell(sell)
@@ -380,7 +428,29 @@ local function triggerSell(sell)
         return false
     end
 
-    if not firePrompt(sell) then
+    -- SellPrompt.Enabled is driven by the game (a carried stack exists and the
+    -- plot is ours). If it is momentarily off, turn it on for this one trigger.
+    local wasEnabled = sell.Enabled
+
+    if not wasEnabled then
+        pcall(function()
+            sell.Enabled = true
+        end)
+    end
+
+    local fired = firePrompt(sell)
+
+    if not wasEnabled then
+        task.delay(0.3, function()
+            pcall(function()
+                if sell.Parent then
+                    sell.Enabled = false
+                end
+            end)
+        end)
+    end
+
+    if not fired then
         return false
     end
 
@@ -410,6 +480,16 @@ local function clearCarry()
     end
 
     for _ = 1, SELL_ROUNDS do
+        if not carriedStack() then
+            return true
+        end
+
+        -- No box is left in the stack, so there is nothing more to sell: firing
+        -- the prompt again only replays the game's sell animation on nothing.
+        if carriedCount() == 0 then
+            return false
+        end
+
         if not triggerSell(findSellPrompt()) then
             return false
         end
@@ -420,6 +500,25 @@ local function clearCarry()
     end
 
     return false
+end
+
+-- Last resort for the leftover stack: the server emptied it but never
+-- destroyed the model, so the game still thinks a box is in hand and pickups
+-- stay off. With no box parts left there is nothing to sell, so the empty model
+-- is dropped on this client and the carry resets - exactly what walking back to
+-- the seller and selling by hand did.
+local function dropStuckStack()
+    local stack = carriedStack()
+
+    if not stack or #stackBoxParts() > 0 then
+        return false
+    end
+
+    stack:Destroy()
+    crate.stuckCleared = crate.stuckCleared + 1
+    updateCrateStatus("dropped the empty carried stack - carry is 0 again")
+
+    return true
 end
 
 local function sellCrates()
@@ -479,19 +578,47 @@ local function crateTick()
     end
 
     -- Nothing visible in hand but the stack still exists: the leftover the sell
-    -- should have destroyed. Sell it off, retrying slowly if the server refuses.
+    -- should have destroyed.
     if carriedStack() then
         local now = os.clock()
+
+        if #stackBoxParts() == 0 then
+            crate.emptySince = crate.emptySince or now
+
+            if now - crate.emptySince >= EMPTY_DROP then
+                local dropped = dropStuckStack()
+
+                if not dropped and now >= crate.clearAt then
+                    crate.clearAt = now + CLEAR_RETRY
+                    sellCrates()
+                end
+            elseif now >= crate.clearAt then
+                crate.clearAt = now + CLEAR_RETRY
+                sellCrates()
+
+                if carriedStack() and #stackBoxParts() == 0 then
+                    updateCrateStatus("empty carried stack - dropping it in a moment")
+                end
+            else
+                updateCrateStatus("empty carried stack - clearing it shortly")
+            end
+
+            return
+        end
+
+        crate.emptySince = nil
 
         if now >= crate.clearAt then
             crate.clearAt = now + CLEAR_RETRY
             sellCrates()
         else
-            updateCrateStatus("empty carried stack - clearing it shortly")
+            updateCrateStatus("leftover carried boxes - selling them")
         end
 
         return
     end
+
+    crate.emptySince = nil
 
     updateCrateStatus("no crates on your plot")
 end
@@ -665,20 +792,25 @@ end
 -- the server-side plot keeps running while this client stops drawing it. Every
 -- switch remembers what it changed and puts it back when turned off.
 local Lighting = game:GetService("Lighting")
+local CollectionService = game:GetService("CollectionService")
 
 local perf = {
     hidePlots = false,
     hidePlayers = false,
     stripEffects = false,
     lowGraphics = false,
+    pruneProducts = false,
     plotsHidden = 0,
     effectsStripped = 0,
     decorRemoved = 0,
+    productsRemoved = 0,
+    sweeps = 0,
 }
 
 local perfStatus = nil
 
 local originalEnabled = setmetatable({}, { __mode = "k" })
+local originalPhysics = setmetatable({}, { __mode = "k" })
 local originalShadows = nil
 local originalEnvironment = nil
 local watchedPlots = {}
@@ -705,6 +837,34 @@ local function applyVisibility(item, hidden)
 
         if hidden then
             item.CastShadow = false
+
+            if originalPhysics[item] == nil then
+                originalPhysics[item] = {
+                    anchored = item.Anchored,
+                    collide = item.CanCollide,
+                    query = item.CanQuery,
+                    touch = item.CanTouch,
+                }
+            end
+
+            -- A hidden plot should not cost physics, collision or touch events
+            -- every frame; freezing its parts is where most of the gain is.
+            pcall(function()
+                item.CanCollide = false
+                item.CanQuery = false
+                item.CanTouch = false
+                item.Anchored = true
+            end)
+        elseif originalPhysics[item] ~= nil then
+            local saved = originalPhysics[item]
+            originalPhysics[item] = nil
+
+            pcall(function()
+                item.Anchored = saved.anchored
+                item.CanCollide = saved.collide
+                item.CanQuery = saved.query
+                item.CanTouch = saved.touch
+            end)
         end
     elseif item:IsA("BillboardGui") or item:IsA("SurfaceGui") or item:IsA("ScreenGui") then
         toggleEffect(item, hidden)
@@ -723,15 +883,19 @@ local function updatePerfStatus()
     perfStatus:Set({
         Title = "Performance",
         Content = string.format(
-            "other plots hidden: %s (%d plots)\nother players hidden: %s\n"
-                .. "effects stripped: %s (%d)\nlow graphics: %s\ndecor removed: %d",
+            "other plots hidden/frozen: %s (%d plots)\nother players hidden: %s\n"
+                .. "effects stripped: %s (%d)\nlow graphics: %s\ndecor removed: %d\n"
+                .. "fruit and pieces pruned: %s (%d)\nsweeps run: %d",
             perf.hidePlots and "yes" or "no",
             perf.plotsHidden,
             perf.hidePlayers and "yes" or "no",
             perf.stripEffects and "yes" or "no",
             perf.effectsStripped,
             perf.lowGraphics and "yes" or "no",
-            perf.decorRemoved
+            perf.decorRemoved,
+            perf.pruneProducts and "yes" or "no",
+            perf.productsRemoved,
+            perf.sweeps
         ),
     })
 end
@@ -935,7 +1099,115 @@ local function setLowGraphics(enabled)
     updatePerfStatus()
 end
 
+-- The game keeps every plot's fruit, sliced pieces and conveyor items as real
+-- parts, and they pile up the longer you stay. Ones outside your own plot are
+-- only noise on this client, so they are dropped locally (the game's own
+-- CollectionService tags name them exactly).
+local PRODUCT_TAGS = { "Fruit", "CutPiece", "ConvoyerMovable" }
+
+local function insidePlot(item, plot)
+    local node = item.Parent
+
+    while node and node ~= Workspace do
+        if node == plot then
+            return true
+        end
+
+        node = node.Parent
+    end
+
+    return false
+end
+
+local function pruneProducts()
+    local mine = resolvePlot()
+
+    if not mine then
+        return 0
+    end
+
+    local removed = 0
+
+    for _, tag in ipairs(PRODUCT_TAGS) do
+        for _, item in ipairs(CollectionService:GetTagged(tag)) do
+            if item.Parent and not insidePlot(item, mine) then
+                item:Destroy()
+                removed = removed + 1
+            end
+        end
+    end
+
+    perf.productsRemoved = perf.productsRemoved + removed
+    updatePerfStatus()
+
+    return removed
+end
+
+-- Re-applying the cheap render settings: the game resets lighting and new
+-- streamed content arrives with shadows on, so a one-time pass does not hold.
+local function refreshGraphics()
+    pcall(function()
+        Lighting.GlobalShadows = false
+        Lighting.EnvironmentDiffuseScale = 0
+        Lighting.EnvironmentSpecularScale = 0
+    end)
+
+    pcall(function()
+        settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+    end)
+end
+
+local SWEEP_INTERVAL = 4
+local sweepThread = nil
+local sweepEnabled = false
+
+local function sweep()
+    perf.sweeps = perf.sweeps + 1
+
+    if perf.pruneProducts then
+        pcall(pruneProducts)
+    end
+
+    if perf.lowGraphics then
+        pcall(refreshGraphics)
+    end
+
+    updatePerfStatus()
+end
+
+local function startSweeper()
+    if sweepThread then
+        return
+    end
+
+    sweepEnabled = true
+
+    sweepThread = task.spawn(function()
+        while sweepEnabled do
+            task.wait(SWEEP_INTERVAL)
+
+            local done, err = pcall(sweep)
+
+            if not done then
+                warn("[cut-a-fruit] lag sweep failed: " .. tostring(err))
+            end
+        end
+
+        sweepThread = nil
+    end)
+end
+
+local function stopSweeper()
+    sweepEnabled = false
+
+    if sweepThread then
+        pcall(task.cancel, sweepThread)
+        sweepThread = nil
+    end
+end
+
 local function restorePerformance()
+    pcall(stopSweeper)
     pcall(setOtherPlotsHidden, false)
     pcall(setOtherPlayersHidden, false)
     pcall(setEffectsStripped, false)
@@ -1004,9 +1276,10 @@ perfStatus = PerformanceTab:CreateParagraph({
 
 PerformanceTab:CreateParagraph({
     Title = "Nothing here touches the server",
-    Content = "Other plots are hidden on this client with LocalTransparencyModifier and "
-        .. "disabled effects, decor models are dropped locally, and shadows/quality are "
-        .. "render settings. Your own plot still cuts, sells and rolls normally.",
+    Content = "Other plots are hidden and frozen on this client (no drawing, no collision, "
+        .. "no physics), their effects, fruit and cut pieces are dropped locally, and "
+        .. "shadows/quality are render settings. A sweep runs every few seconds because "
+        .. "the game keeps spawning parts. Your own plot still cuts, sells and rolls normally.",
 })
 
 PerformanceTab:CreateToggle({
@@ -1045,6 +1318,28 @@ PerformanceTab:CreateToggle({
     end,
 })
 
+PerformanceTab:CreateToggle({
+    Name = "Drop other plots' fruit and cut pieces",
+    CurrentValue = true,
+    Flag = "perfProducts",
+    Callback = function(enabled)
+        perf.pruneProducts = enabled
+
+        if enabled then
+            local removed = pruneProducts()
+
+            Rayfield:Notify({
+                Title = "Performance",
+                Content = string.format("dropped %d parts that belong to other plots", removed),
+                Duration = 3,
+                Image = 4483362458,
+            })
+        end
+
+        updatePerfStatus()
+    end,
+})
+
 PerformanceTab:CreateButton({
     Name = "Remove decor and debug lines (one way)",
     Callback = function()
@@ -1067,10 +1362,13 @@ PerformanceTab:CreateButton({
         setEffectsStripped(true)
         removeDecor()
         setLowGraphics(true)
+        perf.pruneProducts = true
+        pruneProducts()
 
         Rayfield:Notify({
             Title = "Performance",
-            Content = "other plots and players hidden, effects stripped, low graphics on",
+            Content = "other plots hidden and frozen, players hidden, effects stripped, "
+                .. "fruit pruned, low graphics on",
             Duration = 3,
             Image = 4483362458,
         })
@@ -1082,6 +1380,9 @@ setOtherPlayersHidden(false)
 setOtherPlotsHidden(true)
 setEffectsStripped(true)
 setLowGraphics(true)
+
+perf.pruneProducts = true
+startSweeper()
 
 
 ----------------------------------------------------------------------
@@ -1262,6 +1563,8 @@ shared.CutAFruit = {
     setEffectsStripped = setEffectsStripped,
     setLowGraphics = setLowGraphics,
     removeDecor = removeDecor,
+    pruneProducts = pruneProducts,
+    sweep = sweep,
 }
 
 refreshStatus()
@@ -1277,6 +1580,10 @@ task.spawn(function()
             -- others the first time ownership resolves.
             if perf.hidePlots then
                 setOtherPlotsHidden(true)
+            end
+
+            if perf.pruneProducts then
+                pruneProducts()
             end
 
             break
