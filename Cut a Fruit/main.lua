@@ -51,6 +51,12 @@
 --   ReplicatedStorage.KnifeRouletteRemotes.KnifeRollResult:OnClientEvent(lever, name, ...)
 --     reports the knife that was rolled
 --
+-- Lag / client-side cleanup (Performance tab):
+--   Everything there is local to this client - other plots are hidden with
+--   LocalTransparencyModifier, their effects are disabled, decor models are
+--   dropped, and shadows/quality are render settings. Nothing is fired at the
+--   server, so your own plot keeps cutting, picking up and selling normally.
+--
 -- Usage:
 --   loadstring(game:HttpGet("https://raw.githubusercontent.com/sidneyy1/Scrieopta/main/Cut%20a%20Fruit/main.lua"))()
 
@@ -284,6 +290,9 @@ end
 ----------------------------------------------------------------------
 
 local CRATE_MAX = 15
+local SELL_SETTLE = 3     -- seconds to wait for the server to clear the stack
+local SELL_ROUNDS = 3     -- extra sell triggers allowed when a stack survives
+local CLEAR_RETRY = 8     -- seconds between attempts to clear a leftover stack
 
 local crate = {
     running = false,
@@ -293,6 +302,7 @@ local crate = {
     soldBoxes = 0,
     note = "idle",
     thread = nil,
+    clearAt = 0,
 }
 
 local crateStatus = nil
@@ -307,24 +317,28 @@ local function carriedStack()
     return nil
 end
 
--- Same test the game's own animations use: a box only counts while a child part
--- is actually visible.
-local function carriedCount()
+-- Exactly the rule the game's own sell animation uses: a carried box is a child
+-- named Box<number> that is still visible. Anything else in the stack cannot be
+-- sold, so counting it would leave the hub stuck on a box that is not there.
+local function carriedParts()
     local stack = carriedStack()
+    local parts = {}
 
     if not stack then
-        return 0
+        return parts
     end
 
-    local count = 0
-
     for _, part in ipairs(stack:GetChildren()) do
-        if part:IsA("BasePart") and part.Transparency < 1 then
-            count = count + 1
+        if part:IsA("BasePart") and part.Transparency < 1 and part.Name:match("^Box%d+$") then
+            parts[#parts + 1] = part
         end
     end
 
-    return count
+    return parts
+end
+
+local function carriedCount()
+    return #carriedParts()
 end
 
 local function updateCrateStatus(note)
@@ -336,40 +350,101 @@ local function updateCrateStatus(note)
         return
     end
 
+    local leftover = carriedStack() ~= nil and carriedCount() == 0
+    local hint = leftover and "\nempty carried stack still on you - selling it off" or ""
+
     crateStatus:Set({
         Title = "Crates",
         Content = string.format(
-            "state: %s\ncarried: %d / %d\npickups: %d  sells: %d  boxes sold: %d\n%s",
+            "state: %s\ncarried: %d / %d\npickups: %d  sells: %d  boxes sold: %d\n%s%s",
             crate.running and "running" or "stopped",
             carriedCount(),
             CRATE_MAX,
             crate.pickups,
             crate.sells,
             crate.soldBoxes,
-            crate.note or "idle"
+            crate.note or "idle",
+            hint
         ),
     })
 end
 
-local function sellCrates()
+local function findSellPrompt()
     local plot = resolvePlot()
-    local sell = findPrompt(plot and plot:FindFirstChild("Sell"), "SellPrompt")
+
+    return findPrompt(plot and plot:FindFirstChild("Sell"), "SellPrompt")
+end
+
+local function triggerSell(sell)
+    if not sell then
+        return false
+    end
+
+    if not firePrompt(sell) then
+        return false
+    end
+
+    crate.sells = crate.sells + 1
+
+    return true
+end
+
+local function waitForCarryClear()
+    local waited = 0
+
+    while carriedStack() and waited < SELL_SETTLE do
+        task.wait(0.2)
+        waited = waited + 0.2
+    end
+
+    return carriedStack() == nil
+end
+
+-- The bug this fixes: one trigger sells the boxes, but the server can leave the
+-- carried stack alive. The game then still reports a box in hand that is not
+-- visible, and only walking to the seller and selling again clears it. Keep
+-- pulling the prompt until the stack is really gone instead of leaving it.
+local function clearCarry()
+    if waitForCarryClear() then
+        return true
+    end
+
+    for _ = 1, SELL_ROUNDS do
+        if not triggerSell(findSellPrompt()) then
+            return false
+        end
+
+        if waitForCarryClear() then
+            return true
+        end
+    end
+
+    return false
+end
+
+local function sellCrates()
+    local sell = findSellPrompt()
 
     if not sell then
-        updateCrateStatus("sell prompt not found")
+        updateCrateStatus("sell prompt not found - carrying no boxes")
         return false
     end
 
     local boxes = carriedCount()
 
-    if not firePrompt(sell) then
+    if not triggerSell(sell) then
         updateCrateStatus("sell prompt refused")
         return false
     end
 
-    crate.sells = crate.sells + 1
     crate.soldBoxes = crate.soldBoxes + boxes
-    updateCrateStatus(string.format("sold %d boxes", boxes))
+
+    if not clearCarry() then
+        updateCrateStatus(string.format("sold %d boxes, but the carried stack will not clear - sell manually once", boxes))
+        return false
+    end
+
+    updateCrateStatus(string.format("sold %d boxes, carry cleared", boxes))
 
     return true
 end
@@ -400,6 +475,21 @@ local function crateTick()
 
     if carried > 0 then
         sellCrates()
+        return
+    end
+
+    -- Nothing visible in hand but the stack still exists: the leftover the sell
+    -- should have destroyed. Sell it off, retrying slowly if the server refuses.
+    if carriedStack() then
+        local now = os.clock()
+
+        if now >= crate.clearAt then
+            crate.clearAt = now + CLEAR_RETRY
+            sellCrates()
+        else
+            updateCrateStatus("empty carried stack - clearing it shortly")
+        end
+
         return
     end
 
@@ -567,6 +657,323 @@ if rollFeed and rollFeed:IsA("RemoteEvent") then
     end)
 end
 
+----------------------------------------------------------------------
+-- Performance (client-side only)
+----------------------------------------------------------------------
+
+-- Other plots are hidden, not deleted: parts get LocalTransparencyModifier, so
+-- the server-side plot keeps running while this client stops drawing it. Every
+-- switch remembers what it changed and puts it back when turned off.
+local Lighting = game:GetService("Lighting")
+
+local perf = {
+    hidePlots = false,
+    hidePlayers = false,
+    stripEffects = false,
+    lowGraphics = false,
+    plotsHidden = 0,
+    effectsStripped = 0,
+    decorRemoved = 0,
+}
+
+local perfStatus = nil
+
+local originalEnabled = setmetatable({}, { __mode = "k" })
+local originalShadows = nil
+local originalEnvironment = nil
+local watchedPlots = {}
+local playerConnections = {}
+local playerAddedConnection = nil
+local plotsFolderConnection = nil
+
+local function toggleEffect(item, hidden)
+    if hidden then
+        if originalEnabled[item] == nil then
+            originalEnabled[item] = item.Enabled
+        end
+
+        item.Enabled = false
+    elseif originalEnabled[item] ~= nil then
+        item.Enabled = originalEnabled[item]
+        originalEnabled[item] = nil
+    end
+end
+
+local function applyVisibility(item, hidden)
+    if item:IsA("BasePart") then
+        item.LocalTransparencyModifier = hidden and 1 or 0
+
+        if hidden then
+            item.CastShadow = false
+        end
+    elseif item:IsA("BillboardGui") or item:IsA("SurfaceGui") or item:IsA("ScreenGui") then
+        toggleEffect(item, hidden)
+    elseif item:IsA("ParticleEmitter") or item:IsA("Beam") or item:IsA("Trail")
+        or item:IsA("Smoke") or item:IsA("Fire") or item:IsA("Sparkles")
+        or item:IsA("Light") then
+        toggleEffect(item, hidden)
+    end
+end
+
+local function updatePerfStatus()
+    if not perfStatus then
+        return
+    end
+
+    perfStatus:Set({
+        Title = "Performance",
+        Content = string.format(
+            "other plots hidden: %s (%d plots)\nother players hidden: %s\n"
+                .. "effects stripped: %s (%d)\nlow graphics: %s\ndecor removed: %d",
+            perf.hidePlots and "yes" or "no",
+            perf.plotsHidden,
+            perf.hidePlayers and "yes" or "no",
+            perf.stripEffects and "yes" or "no",
+            perf.effectsStripped,
+            perf.lowGraphics and "yes" or "no",
+            perf.decorRemoved
+        ),
+    })
+end
+
+local function watchPlot(plot)
+    if not plot or watchedPlots[plot] then
+        return
+    end
+
+    watchedPlots[plot] = plot.DescendantAdded:Connect(function(item)
+        if perf.hidePlots and plot ~= resolvePlot() then
+            applyVisibility(item, true)
+        end
+    end)
+end
+
+local function setOtherPlotsHidden(hidden)
+    perf.hidePlots = hidden
+
+    local plots = Workspace:FindFirstChild("Plots")
+    local mine = resolvePlot()
+
+    if not plots then
+        perf.plotsHidden = 0
+        updatePerfStatus()
+        return 0
+    end
+
+    -- A plot handed to a player who joins later shows up as a new child.
+    if hidden and not plotsFolderConnection then
+        plotsFolderConnection = plots.ChildAdded:Connect(function(plot)
+            if not perf.hidePlots or plot == resolvePlot() then
+                return
+            end
+
+            for _, item in ipairs(plot:GetDescendants()) do
+                applyVisibility(item, true)
+            end
+
+            watchPlot(plot)
+            perf.plotsHidden = perf.plotsHidden + 1
+            updatePerfStatus()
+        end)
+    end
+
+    if not mine then
+        perf.plotsHidden = 0
+        updatePerfStatus()
+        return 0
+    end
+
+    local touched = 0
+
+    for _, plot in ipairs(plots:GetChildren()) do
+        if plot ~= mine then
+            for _, item in ipairs(plot:GetDescendants()) do
+                applyVisibility(item, hidden)
+            end
+
+            watchPlot(plot)
+            touched = touched + 1
+        end
+    end
+
+    perf.plotsHidden = touched
+    updatePerfStatus()
+
+    return touched
+end
+
+local function setCharacterHidden(character, hidden)
+    if not character then
+        return
+    end
+
+    for _, item in ipairs(character:GetDescendants()) do
+        applyVisibility(item, hidden)
+    end
+end
+
+local function trackPlayer(player)
+    if player == LocalPlayer or playerConnections[player] then
+        return
+    end
+
+    setCharacterHidden(player.Character, perf.hidePlayers)
+
+    playerConnections[player] = player.CharacterAdded:Connect(function(character)
+        task.wait(0.1)
+        setCharacterHidden(character, perf.hidePlayers)
+    end)
+end
+
+local function setOtherPlayersHidden(hidden)
+    perf.hidePlayers = hidden
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            trackPlayer(player)
+            setCharacterHidden(player.Character, hidden)
+        end
+    end
+
+    updatePerfStatus()
+end
+
+local function setEffectsStripped(hidden)
+    perf.stripEffects = hidden
+
+    local count = 0
+
+    for _, item in ipairs(Workspace:GetDescendants()) do
+        if item:IsA("ParticleEmitter") or item:IsA("Beam") or item:IsA("Trail")
+            or item:IsA("Smoke") or item:IsA("Fire") or item:IsA("Sparkles")
+            or item:IsA("Light") then
+            toggleEffect(item, hidden)
+            count = count + 1
+        end
+    end
+
+    perf.effectsStripped = count
+    updatePerfStatus()
+
+    return count
+end
+
+-- One-way (the models are client copies, the server still has them): the map's
+-- trees, flower patches and the game's leftover DebugDraw wireframes.
+local DECOR_PATTERN = "^S%d+%s*SMALL_"
+
+local function removeDecor()
+    local removed = 0
+
+    for _, item in ipairs(Workspace:GetChildren()) do
+        local isDecor = (item:IsA("Model") or item:IsA("BasePart"))
+            and item.Name:match(DECOR_PATTERN) ~= nil
+
+        if isDecor or item.Name == "DebugDraw" then
+            item:Destroy()
+            removed = removed + 1
+        end
+    end
+
+    perf.decorRemoved = perf.decorRemoved + removed
+    updatePerfStatus()
+
+    return removed
+end
+
+local function setLowGraphics(enabled)
+    perf.lowGraphics = enabled
+
+    local ok, Rendering = pcall(function()
+        return settings().Rendering
+    end)
+
+    if ok and Rendering then
+        pcall(function()
+            Rendering.QualityLevel = enabled and Enum.QualityLevel.Level01
+                or Enum.QualityLevel.Automatic
+        end)
+    end
+
+    if enabled then
+        if originalShadows == nil then
+            originalShadows = Lighting.GlobalShadows
+        end
+
+        if originalEnvironment == nil then
+            originalEnvironment = {
+                diffuse = Lighting.EnvironmentDiffuseScale,
+                specular = Lighting.EnvironmentSpecularScale,
+            }
+        end
+
+        Lighting.GlobalShadows = false
+
+        pcall(function()
+            Lighting.EnvironmentDiffuseScale = 0
+            Lighting.EnvironmentSpecularScale = 0
+        end)
+
+        for _, item in ipairs(Workspace:GetDescendants()) do
+            if item:IsA("BasePart") then
+                item.CastShadow = false
+            end
+        end
+    else
+        if originalShadows ~= nil then
+            Lighting.GlobalShadows = originalShadows
+        end
+
+        if originalEnvironment then
+            pcall(function()
+                Lighting.EnvironmentDiffuseScale = originalEnvironment.diffuse
+                Lighting.EnvironmentSpecularScale = originalEnvironment.specular
+            end)
+        end
+    end
+
+    updatePerfStatus()
+end
+
+local function restorePerformance()
+    pcall(setOtherPlotsHidden, false)
+    pcall(setOtherPlayersHidden, false)
+    pcall(setEffectsStripped, false)
+    pcall(setLowGraphics, false)
+
+    for plot, connection in pairs(watchedPlots) do
+        pcall(function()
+            connection:Disconnect()
+        end)
+        watchedPlots[plot] = nil
+    end
+
+    for player, connection in pairs(playerConnections) do
+        pcall(function()
+            connection:Disconnect()
+        end)
+        playerConnections[player] = nil
+    end
+
+    if playerAddedConnection then
+        pcall(function()
+            playerAddedConnection:Disconnect()
+        end)
+        playerAddedConnection = nil
+    end
+
+    if plotsFolderConnection then
+        pcall(function()
+            plotsFolderConnection:Disconnect()
+        end)
+        plotsFolderConnection = nil
+    end
+end
+
+playerAddedConnection = Players.PlayerAdded:Connect(function(player)
+    trackPlayer(player)
+end)
+
 local Window = Rayfield:CreateWindow({
     Name = "Scrieopta | Cut a Fruit",
     LoadingTitle = "Cut a Fruit",
@@ -581,6 +988,101 @@ local Window = Rayfield:CreateWindow({
 
 local CuttingTab = Window:CreateTab("Cutting", 4483362458)
 local SessionTab = Window:CreateTab("Session", 4483362458)
+
+local PerformanceTab = Window:CreateTab("Performance", 4483362458)
+
+----------------------------------------------------------------------
+-- Performance tab
+----------------------------------------------------------------------
+
+PerformanceTab:CreateSection("Local cleanup")
+
+perfStatus = PerformanceTab:CreateParagraph({
+    Title = "Performance",
+    Content = "reading...",
+})
+
+PerformanceTab:CreateParagraph({
+    Title = "Nothing here touches the server",
+    Content = "Other plots are hidden on this client with LocalTransparencyModifier and "
+        .. "disabled effects, decor models are dropped locally, and shadows/quality are "
+        .. "render settings. Your own plot still cuts, sells and rolls normally.",
+})
+
+PerformanceTab:CreateToggle({
+    Name = "Hide other players' plots",
+    CurrentValue = true,
+    Flag = "perfOtherPlots",
+    Callback = function(enabled)
+        setOtherPlotsHidden(enabled)
+    end,
+})
+
+PerformanceTab:CreateToggle({
+    Name = "Hide other players",
+    CurrentValue = false,
+    Flag = "perfOtherPlayers",
+    Callback = function(enabled)
+        setOtherPlayersHidden(enabled)
+    end,
+})
+
+PerformanceTab:CreateToggle({
+    Name = "Strip particles, beams and lights",
+    CurrentValue = true,
+    Flag = "perfEffects",
+    Callback = function(enabled)
+        setEffectsStripped(enabled)
+    end,
+})
+
+PerformanceTab:CreateToggle({
+    Name = "Low graphics (shadows off, quality 1)",
+    CurrentValue = true,
+    Flag = "perfGraphics",
+    Callback = function(enabled)
+        setLowGraphics(enabled)
+    end,
+})
+
+PerformanceTab:CreateButton({
+    Name = "Remove decor and debug lines (one way)",
+    Callback = function()
+        local removed = removeDecor()
+
+        Rayfield:Notify({
+            Title = "Performance",
+            Content = string.format("removed %d decoration models for this session", removed),
+            Duration = 3,
+            Image = 4483362458,
+        })
+    end,
+})
+
+PerformanceTab:CreateButton({
+    Name = "Apply all lag reduction",
+    Callback = function()
+        setOtherPlotsHidden(true)
+        setOtherPlayersHidden(true)
+        setEffectsStripped(true)
+        removeDecor()
+        setLowGraphics(true)
+
+        Rayfield:Notify({
+            Title = "Performance",
+            Content = "other plots and players hidden, effects stripped, low graphics on",
+            Duration = 3,
+            Image = 4483362458,
+        })
+    end,
+})
+
+-- The big wins are on by default; each switch can be turned back off.
+setOtherPlayersHidden(false)
+setOtherPlotsHidden(true)
+setEffectsStripped(true)
+setLowGraphics(true)
+
 
 ----------------------------------------------------------------------
 -- Cutting tab
@@ -709,6 +1211,7 @@ CuttingTab:CreateButton({
 local function teardown()
     stopCrates()
     stopRoll()
+    pcall(restorePerformance)
 
     if roll.rewardConnection then
         pcall(function()
@@ -753,6 +1256,12 @@ shared.CutAFruit = {
     startRoll = startRoll,
     stopRoll = stopRoll,
     firePrompt = firePrompt,
+    perf = perf,
+    setOtherPlotsHidden = setOtherPlotsHidden,
+    setOtherPlayersHidden = setOtherPlayersHidden,
+    setEffectsStripped = setEffectsStripped,
+    setLowGraphics = setLowGraphics,
+    removeDecor = removeDecor,
 }
 
 refreshStatus()
@@ -764,6 +1273,12 @@ task.spawn(function()
         refreshStatus()
 
         if resolvePlot() then
+            -- The plot only exists once the character stands on it, so hide the
+            -- others the first time ownership resolves.
+            if perf.hidePlots then
+                setOtherPlotsHidden(true)
+            end
+
             break
         end
     end
@@ -772,4 +1287,4 @@ end)
 updateCrateStatus()
 updateRollStatus()
 
-print("[cut-a-fruit] loaded - plot readout, crate farm and knife roll ready (PlaceId " .. tostring(game.PlaceId) .. ")")
+print("[cut-a-fruit] loaded - plot readout, crate farm, knife roll and local lag cleanup ready (PlaceId " .. tostring(game.PlaceId) .. ")")
