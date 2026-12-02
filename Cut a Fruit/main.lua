@@ -4,7 +4,7 @@
 -- Everything named below is the game's own naming, read out of its client
 -- scripts, so the paths are reference rather than guesses:
 --
---   Workspace.Plots.<player>.KniveSlots.<slot>     one model per knife slot
+--   Workspace.Plots.<plot>.KniveSlots.<slot>       one model per knife slot
 --     Knife (MeshPart)                             the blade the sweep tests
 --     Hitbox (Part)                                strike hitbox, welded to Knife
 --     Upgrade.SurfaceGui.Frame.Lvl / .Cost         slot level and next price
@@ -14,6 +14,11 @@
 --   Workspace.Plots.<player>.AutoSell            auto-sell station + SurfaceGui
 --   Workspace.Plots.<player>.BoxStack            StockpileValue, EarningsGui.Earned
 --   LocalPlayer attribute DataFullyLoaded        set once the server data lands
+--
+-- Plot lookup: plot folders are named "1", "6", ... - never after the player,
+-- so Workspace.Plots.<player> never matches. The server stores the player's plot
+-- name in the AssignedPlotName attribute and stamps every plot with OwnerUserId
+-- (ReplicatedStorage.PlotOwnership), which is what resolvePlot compares.
 --
 -- Cutting flow (KniveSlotCutting.local):
 --   fruit PrimaryPart carries CurrentHP / SpawnId / Tier, slot carries Cutting
@@ -32,17 +37,19 @@
 --   RequestClaimAllIndexGems, RequestUGCClaim, ClaimDailyReward (RemoteFunction)
 --   FruitRemotes: RequestPickup, RequestDrop, RequestMerge, RequestInsertFruit
 --
--- Crates and the lucky block are both server-owned ProximityPrompts - the game
--- ships no remote for either, so the prompt is the whole interface:
---   Workspace.Plots.<player>.Boxes.BoxStack.<BoxN>.PickupBoxesPrompt
+-- Crates and the knife roulette are both server-owned ProximityPrompts - the
+-- game ships no remote for either, so the prompt is the whole interface:
+--   Workspace.Plots.<plot>.Boxes.BoxStack.<BoxN>.PickupBoxesPrompt
 --     hands you a CarriedBoxStack part stack (Box1..Box15, OwnerUserId on the
 --     model); BoxStorageConfig.MaxBoxes = 15 is the carry cap
---   Workspace.Plots.<player>.Sell.Rig...SellPrompt
+--   Workspace.Plots.<plot>.Sell.Rig...SellPrompt
 --     sells whatever the carried stack holds
---   Workspace.Plots.<player>.LuckyBlock.Model.PromixityAttachment.LuckyBlockPrompt
---     rolls the block; the prompt is disabled while the spin plays
---   ReplicatedStorage.LuckyBlockRollResult:OnClientEvent(block, kind, name, display)
---     reports what the roll paid out
+--   Workspace.Plots.<plot>.KinfeRoulette.Lever.Attachment.RollPrompt
+--     the knife roulette lever (game spells the folder "KinfeRoulette"); one
+--     pull rolls a random knife. KnifeRoulette_LocalScript disables the prompt
+--     for the roll and re-enables it after GetRollDuration() + 0.5s (1.8 + 0.5).
+--   ReplicatedStorage.KnifeRouletteRemotes.KnifeRollResult:OnClientEvent(lever, name, ...)
+--     reports the knife that was rolled
 --
 -- Usage:
 --   loadstring(game:HttpGet("https://raw.githubusercontent.com/sidneyy1/Scrieopta/main/Cut%20a%20Fruit/main.lua"))()
@@ -72,14 +79,55 @@ end
 -- Plot / slot reads
 ----------------------------------------------------------------------
 
+local plotCache = nil
+
+local function plotIsMine(plot)
+    local owner = plot:GetAttribute("OwnerUserId")
+
+    if typeof(owner) ~= "number" then
+        return false
+    end
+
+    return owner == LocalPlayer.UserId
+end
+
+-- Plot folders are numbered ("1", "6", ...), so the player's plot is found by
+-- ownership, not by name: AssignedPlotName first, then an OwnerUserId sweep.
 local function resolvePlot()
+    if plotCache and plotCache.Parent and plotIsMine(plotCache) then
+        return plotCache
+    end
+
+    plotCache = nil
+
     local plots = Workspace:FindFirstChild("Plots")
 
     if not plots then
         return nil
     end
 
-    return plots:FindFirstChild(LocalPlayer.Name)
+    local assigned = LocalPlayer:GetAttribute("AssignedPlotName")
+
+    if typeof(assigned) == "string" then
+        local plot = plots:FindFirstChild(assigned)
+
+        if plot and plotIsMine(plot) then
+            plotCache = plot
+            return plot
+        end
+    end
+
+    for _, plot in ipairs(plots:GetChildren()) do
+        if plotIsMine(plot) then
+            plotCache = plot
+            return plot
+        end
+    end
+
+    -- Servers that still name the plot after the player.
+    plotCache = plots:FindFirstChild(LocalPlayer.Name)
+
+    return plotCache
 end
 
 local function resolveSlots()
@@ -143,7 +191,9 @@ local function plotSummary()
     local plot = resolvePlot()
 
     if not plot then
-        return "plot not found (Workspace.Plots." .. LocalPlayer.Name .. ")\nwait for the character to spawn"
+        return "plot not found\nno Workspace.Plots entry has OwnerUserId "
+            .. LocalPlayer.UserId
+            .. "\nwait for the character to spawn"
     end
 
     local slots = resolveSlots()
@@ -390,122 +440,130 @@ local function stopCrates()
 end
 
 ----------------------------------------------------------------------
--- Lucky block roll
+-- Knife roll (roulette lever)
 ----------------------------------------------------------------------
 
-local lucky = {
+local roll = {
     running = false,
     interval = 1,
     rolls = 0,
-    lastReward = "none yet",
+    lastKnife = "none yet",
     note = "idle",
     thread = nil,
     cooldownUntil = 0,
     rewardConnection = nil,
 }
 
-local luckyStatus = nil
+local rollStatus = nil
 
-local function updateLuckyStatus(note)
+local function updateRollStatus(note)
     if note then
-        lucky.note = note
+        roll.note = note
     end
 
-    if not luckyStatus then
+    if not rollStatus then
         return
     end
 
-    luckyStatus:Set({
-        Title = "Lucky block",
+    rollStatus:Set({
+        Title = "Knife roll",
         Content = string.format(
-            "state: %s\nrolls: %d\nlast reward: %s\n%s",
-            lucky.running and "running" or "stopped",
-            lucky.rolls,
-            lucky.lastReward,
-            lucky.note or "idle"
+            "state: %s\nrolls: %d\nlast knife: %s\n%s",
+            roll.running and "running" or "stopped",
+            roll.rolls,
+            roll.lastKnife,
+            roll.note or "idle"
         ),
     })
 end
 
-local function luckyPrompt()
+local function rollPrompt()
     local plot = resolvePlot()
 
     if not plot then
         return nil
     end
 
-    local folder = plot:FindFirstChild("LuckyBlock")
+    local roulette = plot:FindFirstChild("KinfeRoulette")
 
-    if not folder then
+    if not roulette then
         return nil
     end
 
-    return findPrompt(folder, "LuckyBlockPrompt")
+    return findPrompt(roulette, "RollPrompt")
 end
 
-local function luckyTick(force)
-    if not force and os.clock() < lucky.cooldownUntil then
-        updateLuckyStatus("waiting for the spin to finish")
+local function rollTick(force)
+    if not force and os.clock() < roll.cooldownUntil then
+        updateRollStatus("waiting for the lever to reset")
         return
     end
 
-    local prompt = luckyPrompt()
+    local prompt = rollPrompt()
 
     if not prompt then
-        updateLuckyStatus("no lucky block ready on your plot")
+        updateRollStatus("no knife roulette lever on your plot")
         return
     end
 
     if not firePrompt(prompt) then
-        updateLuckyStatus("lucky block prompt refused")
+        updateRollStatus("roll prompt refused")
         return
     end
 
-    lucky.rolls = lucky.rolls + 1
-    -- Shake + spin + reveal + fly ~4s, and the prompt stays disabled for it.
-    lucky.cooldownUntil = os.clock() + 6
-    updateLuckyStatus("rolling")
+    roll.rolls = roll.rolls + 1
+    -- The game disables RollPrompt for GetRollDuration() (1.8s) + 0.5s.
+    roll.cooldownUntil = os.clock() + 2.6
+    updateRollStatus("rolling")
 end
 
-local function startLucky()
-    if lucky.thread then
+local function startRoll()
+    if roll.thread then
         return
     end
 
-    lucky.running = true
+    roll.running = true
 
-    lucky.thread = task.spawn(function()
-        while lucky.running do
-            local done, err = pcall(luckyTick)
+    roll.thread = task.spawn(function()
+        while roll.running do
+            local done, err = pcall(rollTick)
 
             if not done then
-                warn("[cut-a-fruit] lucky roll tick failed: " .. tostring(err))
+                warn("[cut-a-fruit] knife roll tick failed: " .. tostring(err))
             end
 
-            task.wait(lucky.interval)
+            task.wait(roll.interval)
         end
 
-        lucky.thread = nil
+        roll.thread = nil
     end)
 end
 
-local function stopLucky()
-    lucky.running = false
+local function stopRoll()
+    roll.running = false
 
-    if lucky.thread then
-        pcall(task.cancel, lucky.thread)
-        lucky.thread = nil
+    if roll.thread then
+        pcall(task.cancel, roll.thread)
+        roll.thread = nil
     end
 
-    updateLuckyStatus("stopped")
+    updateRollStatus("stopped")
 end
 
-local rollFeed = ReplicatedStorage:FindFirstChild("LuckyBlockRollResult")
+-- KnifeRollResult.OnClientEvent(lever, knifeName, ...) - the second argument is
+-- the knife the roulette landed on.
+local rollFeed = ReplicatedStorage:FindFirstChild("KnifeRouletteRemotes")
+
+rollFeed = rollFeed and rollFeed:FindFirstChild("KnifeRollResult")
 
 if rollFeed and rollFeed:IsA("RemoteEvent") then
-    lucky.rewardConnection = rollFeed.OnClientEvent:Connect(function(_, kind, name, displayName)
-        lucky.lastReward = tostring(displayName or name or kind or "unknown")
-        updateLuckyStatus("got " .. lucky.lastReward)
+    roll.rewardConnection = rollFeed.OnClientEvent:Connect(function(_, knifeName)
+        if typeof(knifeName) ~= "string" then
+            return
+        end
+
+        roll.lastKnife = knifeName
+        updateRollStatus("rolled " .. knifeName)
     end)
 end
 
@@ -603,30 +661,30 @@ CuttingTab:CreateSlider({
 })
 
 ----------------------------------------------------------------------
--- Lucky block UI
+-- Knife roll UI
 ----------------------------------------------------------------------
 
-CuttingTab:CreateSection("Lucky block")
+CuttingTab:CreateSection("Knife roll")
 
-luckyStatus = CuttingTab:CreateParagraph({
-    Title = "Lucky block",
+rollStatus = CuttingTab:CreateParagraph({
+    Title = "Knife roll",
     Content = "idle",
 })
 
 CuttingTab:CreateToggle({
-    Name = "Auto Roll Lucky Blocks",
+    Name = "Auto Roll Knives",
     CurrentValue = false,
-    Flag = "luckyRoll",
+    Flag = "knifeRoll",
     Callback = function(enabled)
         if enabled then
-            startLucky()
+            startRoll()
         else
-            stopLucky()
+            stopRoll()
         end
 
         Rayfield:Notify({
-            Title = "Lucky block",
-            Content = enabled and "rolling every lucky block that appears" or "stopped",
+            Title = "Knife roll",
+            Content = enabled and "pulling the roulette lever" or "stopped",
             Duration = 2,
             Image = 4483362458,
         })
@@ -634,12 +692,12 @@ CuttingTab:CreateToggle({
 })
 
 CuttingTab:CreateButton({
-    Name = "Roll lucky block now",
+    Name = "Pull lever now",
     Callback = function()
-        local done, err = pcall(luckyTick, true)
+        local done, err = pcall(rollTick, true)
 
         if not done then
-            warn("[cut-a-fruit] lucky roll failed: " .. tostring(err))
+            warn("[cut-a-fruit] knife roll failed: " .. tostring(err))
         end
     end,
 })
@@ -650,13 +708,13 @@ CuttingTab:CreateButton({
 
 local function teardown()
     stopCrates()
-    stopLucky()
+    stopRoll()
 
-    if lucky.rewardConnection then
+    if roll.rewardConnection then
         pcall(function()
-            lucky.rewardConnection:Disconnect()
+            roll.rewardConnection:Disconnect()
         end)
-        lucky.rewardConnection = nil
+        roll.rewardConnection = nil
     end
 
     pcall(function()
@@ -689,11 +747,11 @@ shared.CutAFruit = {
     readSlot = readSlot,
     refreshStatus = refreshStatus,
     crate = crate,
-    lucky = lucky,
+    roll = roll,
     startCrates = startCrates,
     stopCrates = stopCrates,
-    startLucky = startLucky,
-    stopLucky = stopLucky,
+    startRoll = startRoll,
+    stopRoll = stopRoll,
     firePrompt = firePrompt,
 }
 
@@ -712,6 +770,6 @@ task.spawn(function()
 end)
 
 updateCrateStatus()
-updateLuckyStatus()
+updateRollStatus()
 
-print("[cut-a-fruit] loaded - plot readout, crate farm and lucky roll ready (PlaceId " .. tostring(game.PlaceId) .. ")")
+print("[cut-a-fruit] loaded - plot readout, crate farm and knife roll ready (PlaceId " .. tostring(game.PlaceId) .. ")")
