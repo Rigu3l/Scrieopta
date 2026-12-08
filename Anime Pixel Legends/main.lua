@@ -687,7 +687,7 @@ local tapThread = nil
 -- reveal waits for a tap on a full-screen TextButton overlay: 3 s per card on a
 -- single pull, 1.2 s on a multi, 30 s on the bulk result screen. The overlay's
 -- Activated handler only fires a BindableEvent, and the wait polls that event,
--- so clicking the overlay collapses the wait to one frame.
+-- so firing that handler collapses the wait to one frame with no mouse input.
 local function overlayButton()
 	for _, d in ipairs(PlayerGui:GetDescendants()) do
 		if d:IsA("TextButton")
@@ -702,28 +702,33 @@ local function overlayButton()
 	return nil
 end
 
-local function clickCentre(gui)
-	local pos = gui.AbsolutePosition
-	local size = gui.AbsoluteSize
-	if size.X <= 0 or size.Y <= 0 then
-		return false
-	end
-	local x = math.floor(pos.X + size.X / 2)
-	local y = math.floor(pos.Y + size.Y / 2)
-	-- Executor builds expose mouse1click; fall back to VirtualInputManager.
-	if type(mouse1click) == "function" then
-		local ok = pcall(mouse1click, x, y)
-		if ok then
+-- The overlay's Activated handler only does v_u_785:Fire(), so firing that
+-- connection in-process collapses the wait without any synthetic mouse input.
+-- No real click is ever sent, so the cursor stays the player's.
+local function pressOverlay(btn)
+	if type(getconnections) == "function" then
+		local fired = false
+		pcall(function()
+			for _, conn in ipairs(getconnections(btn.Activated)) do
+				local sent = pcall(function()
+					conn:Fire()
+				end)
+				if not sent then
+					sent = pcall(function()
+						conn:fire()
+					end)
+				end
+				fired = fired or sent
+			end
+		end)
+		if fired then
 			return true
 		end
 	end
-	local ok, err = pcall(function()
-		local vim = game:GetService("VirtualInputManager")
-		vim:SendMouseButtonEvent(x, y, 0, true, game, 1)
-		task.wait()
-		vim:SendMouseButtonEvent(x, y, 0, false, game, 1)
-	end)
-	return ok, err
+	if type(firesignal) == "function" then
+		return pcall(firesignal, btn.Activated)
+	end
+	return false
 end
 
 local function startTap()
@@ -734,9 +739,9 @@ local function startTap()
 		while CFG.skipSummonAnim do
 			local btn = overlayButton()
 			if btn then
-				pcall(clickCentre, btn)
+				pressOverlay(btn)
 			end
-			task.wait(0.12)
+			task.wait(0.15)
 		end
 		tapThread = nil
 	end)
@@ -1029,8 +1034,9 @@ VisualsTab:CreateToggle({
 VisualsTab:CreateParagraph({
     Title = "Summon",
     Content = "Forces UI.AutoSkipOn true, which is reveal's own skip argument: sub-mythic cards jump to "
-        .. "the bulk result screen and the tap waits drop off 3 s / 30 s. Auto-clicks the reveal "
-        .. "overlay so each remaining card clears in one frame, and stubs BannerUI EmperorIntro / "
+        .. "the bulk result screen and the tap waits drop off 3 s / 30 s. Fires the reveal "
+        .. "overlay's own Activated handler so each remaining card clears in one frame without "
+        .. "touching your mouse, and stubs BannerUI EmperorIntro / "
         .. "DivineIntro / ClockIntro with OwnScenes off. FX flash and the front layer go off too. "
         .. "Toggling off restores every original function.", 
 })
