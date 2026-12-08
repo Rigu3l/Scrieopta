@@ -22,7 +22,7 @@
 	anything claiming to grant them from this side would be a lie.
 
 	Tab 1  Combat  : auto ultimate + auto target with a lowest / boss / first pick
-	Tab 2  Visuals : per-unit ESP tags and a session HUD
+	Tab 2  Visuals : per-unit ESP tags
 	Tab 3  Speed   : local Clock pacing, the Setting speed request, desync shield
 	Tab 4  Debug   : battle bus log, focused-unit inspect, Field dump
 	Tab 5  Session : identifiers, module load state, unload
@@ -101,7 +101,6 @@ local CFG = {
 	targetGap = 0.5,
 	    espFoes = true,
     espTeam = false,
-    hud = true,
     skipSummonAnim = false,
 	paceOverride = false,
 	paceValue = 3,
@@ -533,101 +532,6 @@ end
 
 -- ---------------------------------------------------------------- hud
 
-local HUD, HUD_LABEL, HUD_SUB, LOG_LABEL
-
-local function ensureHud(parent)
-	if HUD and HUD.Parent then
-		return
-	end
-	HUD = Instance.new("Frame")
-	HUD.Name = "APL_OPS_HUD"
-	HUD.BackgroundColor3 = Color3.fromRGB(10, 8, 16)
-	HUD.BackgroundTransparency = 0.25
-	HUD.BorderSizePixel = 0
-	HUD.Size = UDim2.fromOffset(270, 74)
-	HUD.Position = UDim2.fromOffset(12, 12)
-	HUD.ZIndex = 80
-	HUD.Parent = parent
-
-	local corner = Instance.new("UICorner")
-	corner.CornerRadius = UDim.new(0, 6)
-	corner.Parent = HUD
-
-	local stroke = Instance.new("UIStroke")
-	stroke.Color = Color3.fromRGB(120, 90, 200)
-	stroke.Thickness = 1
-	stroke.Parent = HUD
-
-	HUD_LABEL = Instance.new("TextLabel")
-	HUD_LABEL.BackgroundTransparency = 1
-	HUD_LABEL.Size = UDim2.new(1, -10, 0, 16)
-	HUD_LABEL.Position = UDim2.fromOffset(6, 4)
-	HUD_LABEL.Font = Enum.Font.Code
-	HUD_LABEL.TextSize = 12
-	HUD_LABEL.TextColor3 = Color3.fromRGB(235, 235, 245)
-	HUD_LABEL.TextXAlignment = Enum.TextXAlignment.Left
-	HUD_LABEL.Text = ""
-	HUD_LABEL.ZIndex = 81
-	HUD_LABEL.Parent = HUD
-
-	HUD_SUB = Instance.new("TextLabel")
-	HUD_SUB.BackgroundTransparency = 1
-	HUD_SUB.Size = UDim2.new(1, -10, 0, 16)
-	HUD_SUB.Position = UDim2.fromOffset(6, 20)
-	HUD_SUB.Font = Enum.Font.Code
-	HUD_SUB.TextSize = 12
-	HUD_SUB.TextColor3 = Color3.fromRGB(255, 196, 46)
-	HUD_SUB.TextXAlignment = Enum.TextXAlignment.Left
-	HUD_SUB.Text = ""
-	HUD_SUB.ZIndex = 81
-	HUD_SUB.Parent = HUD
-
-	LOG_LABEL = Instance.new("TextLabel")
-	LOG_LABEL.BackgroundTransparency = 1
-	LOG_LABEL.Size = UDim2.new(1, -10, 0, 32)
-	LOG_LABEL.Position = UDim2.fromOffset(6, 38)
-	LOG_LABEL.Font = Enum.Font.Code
-	LOG_LABEL.TextSize = 11
-	LOG_LABEL.TextColor3 = Color3.fromRGB(150, 200, 235)
-	LOG_LABEL.TextXAlignment = Enum.TextXAlignment.Left
-	LOG_LABEL.TextYAlignment = Enum.TextYAlignment.Top
-	LOG_LABEL.TextWrapped = true
-	LOG_LABEL.Text = ""
-	LOG_LABEL.ZIndex = 81
-	LOG_LABEL.Parent = HUD
-end
-
-local function refreshHud()
-	if not HUD or not HUD.Parent then
-		return
-	end
-	local teamAlive, foeAlive = 0, 0
-	local foePool, foeMax = 0, 0
-	for _, view in pairs(views()) do
-		if view.alive and view.root and view.root.Parent then
-			if view.side == "team" then
-				teamAlive = teamAlive + 1
-			elseif view.side == "foe" then
-				foeAlive = foeAlive + 1
-				foePool = foePool + (tonumber(view.hp) or 0)
-				foeMax = foeMax + (tonumber(view.maxHp) or 0)
-			end
-		end
-	end
-	local poolPct = foeMax > 0 and math.floor(foePool / foeMax * 100 + 0.5) or 0
-	HUD_LABEL.Text = string.format("%s  w%d  gems %s", string.upper(BUS.mode), BUS.wave, tostring(BUS.gems))
-	HUD_SUB.Text = string.format("team %d  foes %d  pool %d%%  ev %d", teamAlive, foeAlive, poolPct, BUS.events)
-	if CFG.busLog then
-		local lines = {}
-		for index = 1, math.min(3, #BUS.log) do
-			lines[index] = BUS.log[index]
-		end
-		LOG_LABEL.Text = table.concat(lines, "\n")
-	else
-		LOG_LABEL.Text = "bus tap off  (last: " .. tostring(BUS.lastKey) .. ")"
-	end
-end
-
 -- ---------------------------------------------------------------- pace + shield
 
 local origCheck, origSkip
@@ -906,13 +810,7 @@ local function notify(title, content, duration)
     })
 end
 
-local function setHudVisible(value)
-    CFG.hud = value and true or false
 
-    if HUD then
-        HUD.Visible = CFG.hud
-    end
-end
 
 ----------------------------------------------------------------------
 -- Combat tab
@@ -1007,15 +905,6 @@ VisualsTab:CreateToggle({
     Flag = "espTeam",
     Callback = function(enabled)
         CFG.espTeam = enabled
-    end,
-})
-
-VisualsTab:CreateToggle({
-    Name = "HUD",
-    CurrentValue = CFG.hud,
-    Flag = "hud",
-    Callback = function(enabled)
-        setHudVisible(enabled)
     end,
 })
 
@@ -1314,12 +1203,7 @@ local function teardown()
         ESP_RING[root] = nil
     end
 
-    if HUD then
-        pcall(function()
-            HUD:Destroy()
-        end)
-        HUD = nil
-    end
+    
 
     if ESP_GUI then
         pcall(function()
@@ -1350,7 +1234,6 @@ shared.APL = {
     applyPace = applyPace,
     applyShield = applyShield,
     applySummonSkip = applySummonSkip,
-    refreshHud = refreshHud,
     sweepEsp = sweepEsp,
 }
 
@@ -1396,11 +1279,10 @@ end
 local function boot()
     local gui = ensureGui()
 
-    ensureHud(gui)
     applyShield()
     applyPace()
 
-    local espClock, hudClock = 0, 0
+    local espClock, statusClock = 0, 0
 
     heartbeat = RunService.Heartbeat:Connect(function()
         local now = os.clock()
@@ -1421,13 +1303,12 @@ local function boot()
             end
         end
 
-        if now - hudClock >= 0.25 then
-            hudClock = now
+        		if now - statusClock >= 0.25 then
+			statusClock = now
 
-            applyPace()
-            refreshHud()
-            refreshStatus()
-        end
+			applyPace()
+			refreshStatus()
+		end
     end)
 end
 
