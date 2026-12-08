@@ -681,6 +681,72 @@ end
 local origIntro = nil
 local origPredicates = nil
 local origFxOpts = nil
+local origAutoSkip = nil
+local tapThread = nil
+
+-- reveal waits for a tap on a full-screen TextButton overlay: 3 s per card on a
+-- single pull, 1.2 s on a multi, 30 s on the bulk result screen. The overlay's
+-- Activated handler only fires a BindableEvent, and the wait polls that event,
+-- so clicking the overlay collapses the wait to one frame.
+local function overlayButton()
+	for _, d in ipairs(PlayerGui:GetDescendants()) do
+		if d:IsA("TextButton")
+			and d.ZIndex == 60
+			and d.AutoButtonColor == false
+			and d.Size.X.Scale == 1
+			and d.Size.Y.Scale == 1
+			and d.BackgroundTransparency < 1 then
+			return d
+		end
+	end
+	return nil
+end
+
+local function clickCentre(gui)
+	local pos = gui.AbsolutePosition
+	local size = gui.AbsoluteSize
+	if size.X <= 0 or size.Y <= 0 then
+		return false
+	end
+	local x = math.floor(pos.X + size.X / 2)
+	local y = math.floor(pos.Y + size.Y / 2)
+	-- Executor builds expose mouse1click; fall back to VirtualInputManager.
+	if type(mouse1click) == "function" then
+		local ok = pcall(mouse1click, x, y)
+		if ok then
+			return true
+		end
+	end
+	local ok, err = pcall(function()
+		local vim = game:GetService("VirtualInputManager")
+		vim:SendMouseButtonEvent(x, y, 0, true, game, 1)
+		task.wait()
+		vim:SendMouseButtonEvent(x, y, 0, false, game, 1)
+	end)
+	return ok, err
+end
+
+local function startTap()
+	if tapThread then
+		return
+	end
+	tapThread = task.spawn(function()
+		while CFG.skipSummonAnim do
+			local btn = overlayButton()
+			if btn then
+				pcall(clickCentre, btn)
+			end
+			task.wait(0.12)
+		end
+		tapThread = nil
+	end)
+end
+
+local function stopTap()
+	if tapThread then
+		tapThread = nil
+	end
+end
 
 local function sweepIntroStages()
 	pcall(function()
@@ -739,7 +805,21 @@ local function applySummonSkip()
 			end
 		end
 
+		-- AutoSkipOn() is evaluated at the DoRoll call site and becomes reveal's third
+		-- argument: with it true, sub-mythic cards skip straight to the bulk result
+		-- screen and the waits drop (1.2 s instead of 3 s, 1.5 s instead of 30 s).
+		local uiTable = uiModule()
+		if uiTable and type(uiTable.AutoSkipOn) == "function" then
+			if origAutoSkip == nil then
+				origAutoSkip = uiTable.AutoSkipOn
+			end
+			uiTable.AutoSkipOn = function()
+				return true
+			end
+		end
+
 		sweepIntroStages()
+		startTap()
 	else
 		if origIntro ~= nil then
 			BannerUI.EmperorIntro = origIntro.EmperorIntro
@@ -766,6 +846,12 @@ local function applySummonSkip()
 				FX.Opts = opts
 			end
 			origFxOpts = nil
+		end
+		stopTap()
+		local uiTable = uiModule()
+		if uiTable and origAutoSkip ~= nil then
+			uiTable.AutoSkipOn = origAutoSkip
+			origAutoSkip = nil
 		end
 		sweepIntroStages()
 	end
@@ -942,10 +1028,11 @@ VisualsTab:CreateToggle({
 
 VisualsTab:CreateParagraph({
     Title = "Summon",
-    Content = "Stubs BannerUI EmperorIntro / DivineIntro / ClockIntro and forces OwnScenes off, so the "
-        .. "mythic intro stages never build. FX flash and the front particle layer go off too. "
-        .. "The 0.72 s shimmer inside Client.UI reveal is a local closure and stays. Toggling off "
-        .. "restores the original BannerUI functions.",
+    Content = "Forces UI.AutoSkipOn true, which is reveal's own skip argument: sub-mythic cards jump to "
+        .. "the bulk result screen and the tap waits drop off 3 s / 30 s. Auto-clicks the reveal "
+        .. "overlay so each remaining card clears in one frame, and stubs BannerUI EmperorIntro / "
+        .. "DivineIntro / ClockIntro with OwnScenes off. FX flash and the front layer go off too. "
+        .. "Toggling off restores every original function.", 
 })
 
 VisualsTab:CreateParagraph({
