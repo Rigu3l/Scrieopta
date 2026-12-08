@@ -76,6 +76,9 @@ local Defs = req(Shared, "Defs")
 local Field = req(ClientFolder, "Field")
 local Clock = req(ClientFolder, "Clock")
 local Sync = req(ClientFolder, "Sync")
+-- BannerUI and FX are already required by Client.UI at boot, so these are the live tables.
+local BannerUI = req(ClientFolder, "BannerUI")
+local FX = req(ClientFolder, "FX")
 
 -- Client.UI builds screens at require time, so it is only touched when a guard needs it.
 local UIMod = nil
@@ -96,9 +99,10 @@ local CFG = {
 	autoTarget = true,
 	targetMode = "lowest", -- "lowest" | "boss" | "first"
 	targetGap = 0.5,
-	espFoes = true,
-	espTeam = false,
-	hud = true,
+	    espFoes = true,
+    espTeam = false,
+    hud = true,
+    skipSummonAnim = false,
 	paceOverride = false,
 	paceValue = 3,
 	serverSpeed = 0,
@@ -669,6 +673,104 @@ local function applyPace()
 	end
 end
 
+-- ---------------------------------------------------------------- summon anim
+
+-- Four intros live in BannerUI.MythicIntro and only the generic mythic branch
+-- checks OwnScenes, so a Clock or Emperor roll bypasses it. The predicates are
+-- checked first, so both they and the intro bodies get replaced.
+local origIntro = nil
+local origPredicates = nil
+local origFxOpts = nil
+
+local function sweepIntroStages()
+	pcall(function()
+		for _, gui in ipairs(PlayerGui:GetDescendants()) do
+			local n = gui.Name
+			if n == "EmperorStage" or n == "DivineStage" or n == "ClockStage"
+				or n == "MythicSky" or n == "SummonFlash" then
+				gui:Destroy()
+			end
+		end
+	end)
+end
+
+local function applySummonSkip()
+	if not BannerUI then
+		return
+	end
+	if CFG.skipSummonAnim then
+		if origIntro == nil then
+			origIntro = {
+				EmperorIntro = BannerUI.EmperorIntro,
+				DivineIntro = BannerUI.DivineIntro,
+				ClockIntro = BannerUI.ClockIntro,
+				OwnScenes = BannerUI.OwnScenes,
+			}
+			origPredicates = {
+				HasEmperor = BannerUI.HasEmperor,
+				HasClock = BannerUI.HasClock,
+			}
+		end
+		-- MythicIntro pcalls each branch and destroys its own stage on error,
+		-- so the stubs must succeed quietly rather than throw.
+		BannerUI.EmperorIntro = function() end
+		BannerUI.DivineIntro = function() end
+		BannerUI.ClockIntro = function() end
+		BannerUI.HasEmperor = function()
+			return false
+		end
+		BannerUI.HasClock = function()
+			return false
+		end
+		BannerUI.OwnScenes = false
+
+		if FX then
+			origFxOpts = origFxOpts or {
+				flash = FX.Opts and FX.Opts.flash,
+				fx = FX.Opts and FX.Opts.fx,
+				shake = FX.Opts and FX.Opts.shake,
+				nums = FX.Opts and FX.Opts.nums,
+			}
+			local opts = { flash = false, fx = 1, shake = false, nums = false }
+			if type(FX.SetOpts) == "function" then
+				pcall(FX.SetOpts, opts)
+			else
+				FX.Opts = opts
+			end
+		end
+
+		sweepIntroStages()
+	else
+		if origIntro ~= nil then
+			BannerUI.EmperorIntro = origIntro.EmperorIntro
+			BannerUI.DivineIntro = origIntro.DivineIntro
+			BannerUI.ClockIntro = origIntro.ClockIntro
+			BannerUI.OwnScenes = origIntro.OwnScenes
+			origIntro = nil
+		end
+		if origPredicates ~= nil then
+			BannerUI.HasEmperor = origPredicates.HasEmperor
+			BannerUI.HasClock = origPredicates.HasClock
+			origPredicates = nil
+		end
+		if FX and origFxOpts ~= nil then
+			local opts = {
+				flash = origFxOpts.flash ~= false,
+				fx = origFxOpts.fx == 1 and 1 or 2,
+				shake = origFxOpts.shake ~= false,
+				nums = origFxOpts.nums ~= false,
+			}
+			if type(FX.SetOpts) == "function" then
+				pcall(FX.SetOpts, opts)
+			else
+				FX.Opts = opts
+			end
+			origFxOpts = nil
+		end
+		sweepIntroStages()
+	end
+end
+
 local function requestServerSpeed()
 	local remote = Remote("Setting")
 	if not remote then
@@ -824,6 +926,26 @@ VisualsTab:CreateToggle({
     Callback = function(enabled)
         setHudVisible(enabled)
     end,
+})
+
+VisualsTab:CreateSection("Summon")
+
+VisualsTab:CreateToggle({
+    Name = "Skip Summon Animation",
+    CurrentValue = CFG.skipSummonAnim,
+    Flag = "skipSummonAnim",
+    Callback = function(enabled)
+        CFG.skipSummonAnim = enabled
+        applySummonSkip()
+    end,
+})
+
+VisualsTab:CreateParagraph({
+    Title = "Summon",
+    Content = "Stubs BannerUI EmperorIntro / DivineIntro / ClockIntro and forces OwnScenes off, so the "
+        .. "mythic intro stages never build. FX flash and the front particle layer go off too. "
+        .. "The 0.72 s shimmer inside Client.UI reveal is a local closure and stays. Toggling off "
+        .. "restores the original BannerUI functions.",
 })
 
 VisualsTab:CreateParagraph({
@@ -1064,9 +1186,11 @@ local function teardown()
     CFG.autoTarget = false
     CFG.paceOverride = false
     CFG.syncShield = false
+    CFG.skipSummonAnim = false
 
     pcall(applyPace)
     pcall(applyShield)
+    pcall(applySummonSkip)
 
     if heartbeat then
         pcall(function()
@@ -1132,6 +1256,7 @@ shared.APL = {
     views = views,
     applyPace = applyPace,
     applyShield = applyShield,
+    applySummonSkip = applySummonSkip,
     refreshHud = refreshHud,
     sweepEsp = sweepEsp,
 }
