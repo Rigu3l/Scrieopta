@@ -35,6 +35,11 @@ local GAMES = {
 		universeId = 10611276848,
 		file = "Cut a Fruit/main.lua",
 	},
+	[127888232241302] = { -- Anime Pixel Legends (FairsGames) - UniverseId 10774764208
+		name = "Anime Pixel Legends",
+		universeId = 10774764208,
+		file = "Anime Pixel Legends/main.lua",
+	},
 	-- Example for the next game:
 	-- [1234567890] = {
 	-- 	name = "Some Other Game",

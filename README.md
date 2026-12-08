@@ -95,6 +95,23 @@ Direct loadstring (no router):
 loadstring(game:HttpGet("https://raw.githubusercontent.com/sidneyy1/Scrieopta/main/Defeat%20Anime%20RNG/main.lua"))()
 ```
 
+### Anime Pixel Legends
+
+See [`Anime Pixel Legends/`](Anime%20Pixel%20Legends/) — PlaceId 127888232241302, UniverseId 10774764208. Client hub for the UPD3 build, wired to the game own remotes and read out of its ReplicatedStorage dump:
+
+- **Combat** — Auto Ult fires `Remotes.Special:FireServer(unitId)` off `Field.views` energy, one unit per gap, own units only. Auto Target picks the lowest HP%, the boss first, or the first alive foe and only fires `Remotes.Target` when `Field.focus` disagrees with the pick.
+- **Visuals** — per-unit ESP tags (key, HP%, hp/maxHp, energy, BOSS/ELITE, gold ring on the focused target) parented to the unit model, plus a session HUD with mode, wave, gems, team/foe counts and the battle bus event count.
+- **Speed** — `Client.Clock.set(n)` local pacing, the legitimate `Setting:FireServer("speed", n)` request, and a desync shield that stubs `Client.Sync.Check` / `Sync.Skip` so the 1.5 s stall guard cannot force a Resync mid fight.
+- **Debug** — battle bus ring buffer over `Remotes.Battle` (state, wave, energy, cleared, defeat, attack, hit, die, summon, loot, drop, target), focused-unit inspect, full `Field.views` dump.
+
+Nothing in the hub grants currency, rolls, gear, pets or damage. The dump is client-only, and the server owns all of that.
+
+Direct loadstring (no router):
+
+```lua
+loadstring(game:HttpGet("https://raw.githubusercontent.com/sidneyy1/Scrieopta/main/Anime%20Pixel%20Legends/main.lua"))()
+```
+
 ## RemoteSpy (any game)
 
 `RemoteSpy.lua` at the repo root — hooks every RemoteEvent / RemoteFunction and streams the calls live to the RemoteSpy Receiver site (Supabase). Works in any game, not just the ones above.
