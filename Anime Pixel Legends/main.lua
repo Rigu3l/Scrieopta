@@ -28,7 +28,7 @@
 	Tab 5  Session : identifiers, module load state, unload
 
 	Usage:
-	  loadstring(game:HttpGet("https://raw.githubusercontent.com/sidneyy1/Scrieopta/main/Anime%20Pixel%20Legends/main.lua"))()
+	  loadstring(game:HttpGet("https://raw.githubusercontent.com/Rigu3l/Scrieopta/main/Anime%20Pixel%20Legends/main.lua"))()
 --]]
 
 local shared = getgenv and getgenv() or _G

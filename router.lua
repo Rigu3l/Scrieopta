@@ -3,9 +3,9 @@
 -- To add a new game, add one line to the GAMES table below.
 --
 -- Usage (same in every game):
---   loadstring(game:HttpGet("https://raw.githubusercontent.com/sidneyy1/Scrieopta/main/router.lua"))()
+--   loadstring(game:HttpGet("https://raw.githubusercontent.com/Rigu3l/Scrieopta/main/router.lua"))()
 
-local BASE = "https://raw.githubusercontent.com/sidneyy1/Scrieopta/main/"
+local BASE = "https://raw.githubusercontent.com/Rigu3l/Scrieopta/main/"
 
 -- One entry per game. PlaceId is the main key (it never changes for a game);
 -- UniverseId + name are fallbacks in case a game is re-uploaded under a new PlaceId.

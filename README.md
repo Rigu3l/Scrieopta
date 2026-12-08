@@ -3,7 +3,7 @@
 One loadstring for every game. The router checks which game you are in and runs only that game's script.
 
 ```lua
-loadstring(game:HttpGet("https://raw.githubusercontent.com/sidneyy1/Scrieopta/main/router.lua"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/Rigu3l/Scrieopta/main/router.lua"))()
 ```
 
 ## Games
@@ -109,7 +109,7 @@ Nothing in the hub grants currency, rolls, gear, pets or damage. The dump is cli
 Direct loadstring (no router):
 
 ```lua
-loadstring(game:HttpGet("https://raw.githubusercontent.com/sidneyy1/Scrieopta/main/Anime%20Pixel%20Legends/main.lua"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/Rigu3l/Scrieopta/main/Anime%20Pixel%20Legends/main.lua"))()
 ```
 
 ## RemoteSpy (any game)
